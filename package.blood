@@ -1,0 +1,6 @@
+Package {
+    name: "bhexyl"
+    src: "."
+    entry: "bhexyl.main"
+    ffi: Ffi {}
+}

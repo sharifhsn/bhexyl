@@ -1,0 +1,81 @@
+namespace bhexyl
+
+priv fn plain_cfg() -> Config {
+    let cfg: Config = default_config()
+    cfg.show_color = false
+    move cfg
+}
+
+test "empty input matches hexyl" {
+    let out: std.bytes.Bytes = render_bytes(b"", plain_cfg(), default_palette())
+    let s: str = out.to_str()?
+    let expected: str = "┌────────┬─────────────────────────┬─────────────────────────┬────────┬────────┐\n│        │ No content              │                         │        │        │\n└────────┴─────────────────────────┴─────────────────────────┴────────┴────────┘\n"
+    assert s == expected
+}
+
+test "short input matches hexyl" {
+    let out: std.bytes.Bytes = render_bytes(b"spam", plain_cfg(), default_palette())
+    let s: str = out.to_str()?
+    let expected: str = "┌────────┬─────────────────────────┬─────────────────────────┬────────┬────────┐\n│00000000│ 73 70 61 6d             ┊                         │spam    ┊        │\n└────────┴─────────────────────────┴─────────────────────────┴────────┴────────┘\n"
+    assert s == expected
+}
+
+test "display offset matches hexyl" {
+    let cfg: Config = plain_cfg()
+    cfg.display_offset = 0xdeadbeefu64
+    let out: std.bytes.Bytes = render_bytes(b"spamspamspamspamspam", move cfg, default_palette())
+    let s: str = out.to_str()?
+    let expected: str = "┌────────┬─────────────────────────┬─────────────────────────┬────────┬────────┐\n│deadbeef│ 73 70 61 6d 73 70 61 6d ┊ 73 70 61 6d 73 70 61 6d │spamspam┊spamspam│\n│deadbeff│ 73 70 61 6d             ┊                         │spam    ┊        │\n└────────┴─────────────────────────┴─────────────────────────┴────────┴────────┘\n"
+    assert s == expected
+}
+
+test "squeeze zeros matches hexyl" {
+    let data: Vec<u8> = Vec.with_capacity<u8>(33u64)
+    for _i in 0..33u64 { data.push(0u8) }
+    let out: std.bytes.Bytes = render_bytes(data.view_of(), plain_cfg(), default_palette())
+    let s: str = out.to_str()?
+    let expected: str = "┌────────┬─────────────────────────┬─────────────────────────┬────────┬────────┐\n│00000000│ 00 00 00 00 00 00 00 00 ┊ 00 00 00 00 00 00 00 00 │⋄⋄⋄⋄⋄⋄⋄⋄┊⋄⋄⋄⋄⋄⋄⋄⋄│\n│*       │                         ┊                         │        ┊        │\n│00000020│ 00                      ┊                         │⋄       ┊        │\n└────────┴─────────────────────────┴─────────────────────────┴────────┴────────┘\n"
+    assert s == expected
+}
+
+test "squeeze nonzero matches hexyl" {
+    let out: std.bytes.Bytes = render_bytes(b"000000000000000000000000000000000", plain_cfg(), default_palette())
+    let s: str = out.to_str()?
+    let expected: str = "┌────────┬─────────────────────────┬─────────────────────────┬────────┬────────┐\n│00000000│ 30 30 30 30 30 30 30 30 ┊ 30 30 30 30 30 30 30 30 │00000000┊00000000│\n│*       │                         ┊                         │        ┊        │\n│00000020│ 30                      ┊                         │0       ┊        │\n└────────┴─────────────────────────┴─────────────────────────┴────────┴────────┘\n"
+    assert s == expected
+}
+
+test "issue 238 display offset in last line" {
+    let out: std.bytes.Bytes = render_bytes(b"AAAAAAAAAAAAAAAACCCC", plain_cfg(), default_palette())
+    let s: str = out.to_str()?
+    let expected: str = "┌────────┬─────────────────────────┬─────────────────────────┬────────┬────────┐\n│00000000│ 41 41 41 41 41 41 41 41 ┊ 41 41 41 41 41 41 41 41 │AAAAAAAA┊AAAAAAAA│\n│00000010│ 43 43 43 43             ┊                         │CCCC    ┊        │\n└────────┴─────────────────────────┴─────────────────────────┴────────┴────────┘\n"
+    assert s == expected
+}
+
+test "include mode from file matches hexyl" {
+    let cfg: Config = plain_cfg()
+    cfg.include_kind = IncludeKind.File
+    cfg.include_name = "test.txt"
+    let out: std.bytes.Bytes = render_bytes(b"spamspamspamspamspam", move cfg, default_palette())
+    let s: str = out.to_str()?
+    let expected: str = "unsigned char test_txt[] = {\n  0x73, 0x70, 0x61, 0x6d, 0x73, 0x70, 0x61, 0x6d, 0x73, 0x70, 0x61, 0x6d,\n  0x73, 0x70, 0x61, 0x6d, 0x73, 0x70, 0x61, 0x6d\n};\nunsigned int test_txt_len = 20;\n"
+    assert s == expected
+}
+
+test "include mode from stdin matches hexyl" {
+    let cfg: Config = plain_cfg()
+    cfg.include_kind = IncludeKind.Stdin
+    let out: std.bytes.Bytes = render_bytes(b"spamspamspamspamspam", move cfg, default_palette())
+    let s: str = out.to_str()?
+    let expected: str = "  0x73, 0x70, 0x61, 0x6d, 0x73, 0x70, 0x61, 0x6d, 0x73, 0x70, 0x61, 0x6d,\n  0x73, 0x70, 0x61, 0x6d, 0x73, 0x70, 0x61, 0x6d\n"
+    assert s == expected
+}
+
+test "byte offset units parse correctly" {
+    let p1: ParsedOffset = parse_byte_offset("4KiB", 512u64)?
+    assert p1.value == 4096u64 && p1.kind == OffsetKind.Forward
+    let p2: ParsedOffset = parse_byte_offset("0xff", 512u64)?
+    assert p2.value == 255u64 && p2.kind == OffsetKind.Forward
+    let p3: ParsedOffset = parse_byte_offset("-2blocks", 1024u64)?
+    assert p3.value == 2048u64 && p3.kind == OffsetKind.BackwardFromEnd
+}

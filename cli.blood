@@ -1,0 +1,479 @@
+namespace bhexyl
+
+pub const VERSION: str = "bhexyl 0.1.0 (hexyl 0.17.0 compatible)"
+
+pub const HELP_TEXT: str = "A command-line hex viewer (Blood rewrite of hexyl)\n\nUsage: bhexyl [OPTIONS] [FILE]\n\nArguments:\n  [FILE]  The file to display. If no FILE argument is given, read from STDIN.\n\nOptions:\n  -n, --length <N>              Only read N bytes from the input (aliases: -c, -l, --bytes)\n  -s, --skip <N>                Skip the first N bytes (negative seeks from end)\n      --block-size <SIZE>       Sets the size of the `block` unit [default: 512]\n  -v, --no-squeezing            Displays all input data\n      --color <WHEN>            When to use colors: always, auto, never, force [default: always]\n      --border <STYLE>          Border style: unicode, ascii, none [default: unicode]\n  -p, --plain                   --no-characters --no-position --border=none --color=never\n      --no-characters           Do not show the character panel on the right\n  -C, --characters              Show the character panel on the right\n      --character-table <FMT>   default, ascii, codepage-1047, codepage-437, braille\n      --color-scheme <FMT>      default, gradient\n  -P, --no-position             Do not show the position panel on the left\n  -o, --display-offset <N>      Add N bytes to the displayed file position [default: 0]\n      --panels <N>              Number of hex data panels (or 'auto')\n  -g, --group-size <N>          Octets per group: 1, 2, 4, 8 [default: 1]\n      --endianness <FMT>        big, little [default: big]\n  -e                            Alias for --endianness=little\n  -b, --base <B>                binary, octal, decimal, hexadecimal (or b,o,d,x,2,8,10,16)\n      --terminal-width <N>      Sets the number of terminal columns to be displayed\n      --print-color-table       Print a table showing how different types of bytes are colored\n  -i, --include                 Output in C include file style\n  -h, --help                    Print help\n  -V, --version                 Print version\n"
+
+@derive(Copy, Eq)
+pub enum CliAction {
+    Run,
+    Help,
+    Version,
+    PrintColorTable,
+}
+
+@derive(Copy, Eq)
+pub enum OffsetKind {
+    Forward,
+    BackwardFromEnd,
+}
+
+@derive(Copy, Eq)
+pub struct ParsedOffset {
+    pub value: u64,
+    pub kind: OffsetKind,
+}
+
+pub struct CliOptions {
+    pub action: CliAction,
+    pub file: Option<str>,
+    pub length: Option<u64>,
+    pub skip: Option<ParsedOffset>,
+    pub no_squeezing: bool,
+    pub color: ColorWhen,
+    pub border: BorderStyle,
+    pub plain: bool,
+    pub no_characters: bool,
+    pub character_table: CharacterTable,
+    pub color_scheme: ColorScheme,
+    pub no_position: bool,
+    pub display_offset: u64,
+    pub panels_auto: bool,
+    pub panels_explicit: Option<u64>,
+    pub group_size: u64,
+    pub endianness: Endianness,
+    pub base: Base,
+    pub terminal_width: Option<u64>,
+    pub include_mode: bool,
+}
+
+pub struct CliError {
+    pub message: str,
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len)
+    for i in 0..b.len {
+        let c: u8 = b[i]
+        if c >= 'A' && c <= 'Z' {
+            out.push_byte((c.to_u64() + 32u64).to_u8())
+        } else {
+            out.push_byte(c)
+        }
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn parse_hex_u64(s: str) -> u64 fails { CliError } {
+    let b: [u8] = s
+    if b.len == 0u64 {
+        fail CliError { message: "empty hex number" }
+    }
+    let acc: u64 = 0u64
+    for i in 0..b.len {
+        let c: u8 = b[i]
+        let d: u64 = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if c >= 'a' && c <= 'f' {
+            (c - 'a').to_u64() + 10u64
+        } else if c >= 'A' && c <= 'F' {
+            (c - 'A').to_u64() + 10u64
+        } else {
+            fail CliError { message: "invalid hex digit in '$s'" }
+        }
+        if acc > 0x0fffffffffffffffu64 {
+            fail CliError { message: "hex number overflow: '$s'" }
+        }
+        acc = (acc << 4u64) | d
+    }
+    acc
+}
+
+pub fn parse_byte_offset(raw: str, block_size: u64) -> ParsedOffset fails { CliError } {
+    let b: [u8] = raw
+    if b.len == 0u64 {
+        fail CliError { message: "empty byte offset" }
+    }
+    let kind: OffsetKind = OffsetKind.Forward
+    let start: u64 = 0u64
+    if b[0u64] == '+' {
+        start = 1u64
+    } else if b[0u64] == '-' {
+        kind = OffsetKind.BackwardFromEnd
+        start = 1u64
+    }
+    if start >= b.len {
+        fail CliError { message: "no digits after sign in '$raw'" }
+    }
+    let rest: str = raw[start..b.len]
+    if rest.starts_with("0x") || rest.starts_with("0X") {
+        let hex_part: str = rest[2..rest.len()]
+        let val: u64 = parse_hex_u64(hex_part)?
+        return ParsedOffset { value: val, kind }
+    }
+    // Split leading ASCII digits and trailing unit
+    let rb: [u8] = rest
+    let d_end: u64 = 0u64
+    while d_end < rb.len && rb[d_end] >= '0' && rb[d_end] <= '9' {
+        d_end += 1u64
+    }
+    if d_end == 0u64 {
+        fail CliError { message: "invalid byte offset '$raw'" }
+    }
+    let num_str: str = rest[0..d_end].clone()
+    let unit_str: str = to_ascii_lower(rest[d_end..rb.len].clone())
+    let num: u64 = try { std.num.parse_u64(num_str)? } catch {
+        std.Malformed { .. } => fail CliError { message: "invalid integer '$num_str'" },
+        std.Overflow { .. } => fail CliError { message: "integer overflow '$num_str'" },
+    }
+    let mult: u64 = if unit_str == "" {
+        1u64
+    } else if unit_str == "kb" {
+        1000u64
+    } else if unit_str == "mb" {
+        1000000u64
+    } else if unit_str == "gb" {
+        1000000000u64
+    } else if unit_str == "tb" {
+        1000000000000u64
+    } else if unit_str == "kib" {
+        1024u64
+    } else if unit_str == "mib" {
+        1048576u64
+    } else if unit_str == "gib" {
+        1073741824u64
+    } else if unit_str == "tib" {
+        1099511627776u64
+    } else if unit_str == "block" || unit_str == "blocks" {
+        block_size
+    } else {
+        fail CliError { message: "invalid unit '$unit_str'" }
+    }
+    if mult > 0u64 && num > 0x7fffffffffffffffu64 / mult {
+        fail CliError { message: "byte offset overflow '$raw'" }
+    }
+    ParsedOffset { value: num * mult, kind }
+}
+
+priv fn parse_color_when(v: str) -> ColorWhen fails { CliError } {
+    if v == "always" { ColorWhen.Always }
+    else if v == "auto" { ColorWhen.Auto }
+    else if v == "never" { ColorWhen.Never }
+    else if v == "force" { ColorWhen.Force }
+    else { fail CliError { message: "invalid --color value '$v'" } }
+}
+
+priv fn parse_border_style(v: str) -> BorderStyle fails { CliError } {
+    if v == "unicode" { BorderStyle.Unicode }
+    else if v == "ascii" { BorderStyle.Ascii }
+    else if v == "none" { BorderStyle.None }
+    else { fail CliError { message: "invalid --border value '$v'" } }
+}
+
+priv fn parse_char_table(v: str) -> CharacterTable fails { CliError } {
+    if v == "default" { CharacterTable.Default }
+    else if v == "ascii" { CharacterTable.Ascii }
+    else if v == "codepage-1047" { CharacterTable.CP1047 }
+    else if v == "codepage-437" { CharacterTable.CP437 }
+    else if v == "braille" { CharacterTable.Braille }
+    else { fail CliError { message: "invalid --character-table value '$v'" } }
+}
+
+priv fn parse_color_scheme(v: str) -> ColorScheme fails { CliError } {
+    if v == "default" { ColorScheme.Default }
+    else if v == "gradient" { ColorScheme.Gradient }
+    else { fail CliError { message: "invalid --color-scheme value '$v'" } }
+}
+
+priv fn parse_endianness(v: str) -> Endianness fails { CliError } {
+    if v == "big" { Endianness.Big }
+    else if v == "little" { Endianness.Little }
+    else { fail CliError { message: "invalid --endianness value '$v'" } }
+}
+
+priv fn parse_group_size(v: str) -> u64 fails { CliError } {
+    if v == "1" { 1u64 }
+    else if v == "2" { 2u64 }
+    else if v == "4" { 4u64 }
+    else if v == "8" { 8u64 }
+    else { fail CliError { message: "invalid --group-size value '$v' (expected 1, 2, 4, or 8)" } }
+}
+
+priv fn parse_base(v: str) -> Base fails { CliError } {
+    if v == "2" || v == "b" || v == "bin" || v == "binary" { Base.Binary }
+    else if v == "8" || v == "o" || v == "oct" || v == "octal" { Base.Octal }
+    else if v == "10" || v == "d" || v == "dec" || v == "decimal" { Base.Decimal }
+    else if v == "16" || v == "x" || v == "hex" || v == "hexadecimal" { Base.Hexadecimal }
+    else { fail CliError { message: "invalid --base value '$v'" } }
+}
+
+priv fn split_long_eq(arg: str) -> (str, Option<str>) {
+    let b: [u8] = arg
+    for i in 0..b.len {
+        if b[i] == '=' {
+            return (arg[0..i].clone(), .Some(arg[i + 1u64..b.len].clone()))
+        }
+    }
+    (arg.clone(), .None)
+}
+
+priv fn action_opt(action: CliAction) -> CliOptions {
+    CliOptions {
+        action, file: .None, length: .None, skip: .None,
+        no_squeezing: false, color: ColorWhen.Always, border: BorderStyle.Unicode,
+        plain: false, no_characters: false, character_table: CharacterTable.Default,
+        color_scheme: ColorScheme.Default, no_position: false, display_offset: 0u64,
+        panels_auto: false, panels_explicit: .None, group_size: 1u64,
+        endianness: Endianness.Big, base: Base.Hexadecimal, terminal_width: .None,
+        include_mode: false,
+    }
+}
+
+priv fn take_opt_val(args: Vec<str>, eq_val: Option<str>, idx: u64, flag_name: str) -> (str, u64) fails { CliError } {
+    match eq_val {
+        .Some(v) => (v.clone(), idx),
+        .None => next_arg(args, idx, flag_name)?,
+    }
+}
+
+priv fn next_arg(args: Vec<str>, idx: u64, flag_name: str) -> (str, u64) fails { CliError } {
+    if idx + 1u64 >= args.len() {
+        fail CliError { message: "missing value for '$flag_name'" }
+    }
+    (args[idx + 1u64].clone(), idx + 1u64)
+}
+
+pub fn parse_args(args: Vec<str>) -> CliOptions fails { CliError } {
+    let file: Option<str> = .None
+    let length_raw: Option<str> = .None
+    let skip_raw: Option<str> = .None
+    let block_size_raw: str = "512"
+    let no_squeezing: bool = false
+    let color_set: Option<ColorWhen> = .None
+    let border_set: Option<BorderStyle> = .None
+    let plain: bool = false
+    let no_characters: bool = false
+    let character_table: CharacterTable = CharacterTable.Default
+    let color_scheme: ColorScheme = ColorScheme.Default
+    let no_position: bool = false
+    let display_offset_raw: str = "0"
+    let panels_raw: Option<str> = .None
+    let group_size: u64 = 1u64
+    let endianness: Endianness = Endianness.Big
+    let endianness_set: bool = false
+    let base: Base = Base.Hexadecimal
+    let terminal_width: Option<u64> = .None
+    let include_mode: bool = false
+    let after_dd: bool = false
+
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if after_dd {
+            if file.is_some() { fail CliError { message: "unexpected extra argument '$arg'" } }
+            file = .Some(arg.clone())
+            i += 1u64
+            continue
+        }
+        if arg == "--" {
+            after_dd = true
+            i += 1u64
+            continue
+        }
+        if arg == "-h" || arg == "--help" { return action_opt(CliAction.Help) }
+        if arg == "-V" || arg == "--version" { return action_opt(CliAction.Version) }
+        if arg == "--print-color-table" { return action_opt(CliAction.PrintColorTable) }
+
+        if arg.starts_with("--") {
+            let (name, eq_val) = split_long_eq(arg)
+            if name == "--no-squeezing" { no_squeezing = true }
+            else if name == "--plain" { plain = true }
+            else if name == "--no-characters" { no_characters = true }
+            else if name == "--characters" { no_characters = false }
+            else if name == "--no-position" { no_position = true }
+            else if name == "--include" { include_mode = true }
+            else if name == "--length" || name == "--bytes" {
+                let (v, ni) = take_opt_val(args, eq_val, i, name)?; i = ni; length_raw = .Some(v)
+            } else if name == "--skip" {
+                let (v, ni) = take_opt_val(args, eq_val, i, name)?; i = ni; skip_raw = .Some(v)
+            } else if name == "--block-size" {
+                let (v, ni) = take_opt_val(args, eq_val, i, name)?; i = ni; block_size_raw = v
+            } else if name == "--color" {
+                let (v, ni) = take_opt_val(args, eq_val, i, name)?; i = ni; color_set = .Some(parse_color_when(v)?)
+            } else if name == "--border" {
+                let (v, ni) = take_opt_val(args, eq_val, i, name)?; i = ni; border_set = .Some(parse_border_style(v)?)
+            } else if name == "--character-table" {
+                let (v, ni) = take_opt_val(args, eq_val, i, name)?; i = ni; character_table = parse_char_table(v)?
+            } else if name == "--color-scheme" {
+                let (v, ni) = take_opt_val(args, eq_val, i, name)?; i = ni; color_scheme = parse_color_scheme(v)?
+            } else if name == "--display-offset" {
+                let (v, ni) = take_opt_val(args, eq_val, i, name)?; i = ni; display_offset_raw = v
+            } else if name == "--panels" {
+                let (v, ni) = take_opt_val(args, eq_val, i, name)?; i = ni; panels_raw = .Some(v)
+            } else if name == "--group-size" || name == "--groupsize" {
+                let (v, ni) = take_opt_val(args, eq_val, i, name)?; i = ni; group_size = parse_group_size(v)?
+            } else if name == "--endianness" {
+                let (v, ni) = take_opt_val(args, eq_val, i, name)?; i = ni; endianness = parse_endianness(v)?; endianness_set = true
+            } else if name == "--base" {
+                let (v, ni) = take_opt_val(args, eq_val, i, name)?; i = ni; base = parse_base(v)?
+            } else if name == "--terminal-width" {
+                let (v, ni) = take_opt_val(args, eq_val, i, name)?; i = ni
+                let tw: u64 = try { std.num.parse_u64(v)? } catch {
+                    std.Malformed { .. } => fail CliError { message: "invalid --terminal-width" },
+                    std.Overflow { .. } => fail CliError { message: "overflow --terminal-width" },
+                }
+                if tw == 0u64 { fail CliError { message: "--terminal-width must be nonzero" } }
+                terminal_width = .Some(tw)
+            } else {
+                fail CliError { message: "unknown option '$arg'" }
+            }
+            i += 1u64
+            continue
+        }
+
+        if arg.len() > 1u64 && arg.starts_with("-") {
+            // Short option(s), possibly bundled or with attached value (e.g. -n64, -vp)
+            let ab: [u8] = arg
+            let j: u64 = 1u64
+            while j < ab.len {
+                let ch: u8 = ab[j]
+                if ch == 'v' { no_squeezing = true; j += 1u64 }
+                else if ch == 'p' { plain = true; j += 1u64 }
+                else if ch == 'C' { no_characters = false; j += 1u64 }
+                else if ch == 'P' { no_position = true; j += 1u64 }
+                else if ch == 'e' { endianness = Endianness.Little; endianness_set = true; j += 1u64 }
+                else if ch == 'i' { include_mode = true; j += 1u64 }
+                else if ch == 'n' || ch == 'c' || ch == 'l' || ch == 's' || ch == 'o' || ch == 'g' || ch == 'b' {
+                    let val: str = if j + 1u64 < ab.len {
+                        arg[j + 1u64..ab.len].clone()
+                    } else {
+                        let (v, ni) = next_arg(args, i, arg)?
+                        i = ni
+                        v
+                    }
+                    if ch == 'n' || ch == 'c' || ch == 'l' { length_raw = .Some(val) }
+                    else if ch == 's' { skip_raw = .Some(val) }
+                    else if ch == 'o' { display_offset_raw = val }
+                    else if ch == 'g' { group_size = parse_group_size(val)? }
+                    else if ch == 'b' { base = parse_base(val)? }
+                    break
+                } else {
+                    fail CliError { message: "unknown short option in '$arg'" }
+                }
+            }
+            i += 1u64
+            continue
+        }
+
+        if file.is_some() {
+            fail CliError { message: "unexpected extra argument '$arg'" }
+        }
+        file = .Some(arg.clone())
+        i += 1u64
+    }
+
+    if include_mode && endianness_set {
+        fail CliError { message: "--include cannot be combined with --endianness or -e" }
+    }
+    if panels_raw.is_some() && terminal_width.is_some() {
+        fail CliError { message: "--panels cannot be combined with --terminal-width" }
+    }
+
+    // Parse block size
+    let bs_parsed: ParsedOffset = parse_byte_offset(block_size_raw, 512u64)?
+    if bs_parsed.kind == OffsetKind.BackwardFromEnd || bs_parsed.value == 0u64 {
+        fail CliError { message: "block size must be positive" }
+    }
+    let block_size: u64 = bs_parsed.value
+
+    let skip: Option<ParsedOffset> = match skip_raw {
+        .Some(s) => .Some(parse_byte_offset(s, block_size)?),
+        .None => .None,
+    }
+    let length: Option<u64> = match length_raw {
+        .Some(s) => {
+            let po: ParsedOffset = parse_byte_offset(s, block_size)?
+            if po.kind == OffsetKind.BackwardFromEnd {
+                fail CliError { message: "--length must be non-negative" }
+            }
+            .Some(po.value)
+        },
+        .None => .None,
+    }
+    let disp_po: ParsedOffset = parse_byte_offset(display_offset_raw, block_size)?
+    if disp_po.kind == OffsetKind.BackwardFromEnd {
+        fail CliError { message: "--display-offset must be non-negative" }
+    }
+
+    let panels_auto: bool = false
+    let panels_explicit: Option<u64> = .None
+    match panels_raw {
+        .Some(ps) => {
+            if ps == "auto" {
+                panels_auto = true
+            } else {
+                let pn: u64 = try { std.num.parse_u64(ps)? } catch {
+                    std.Malformed { .. } => fail CliError { message: "invalid --panels '$ps'" },
+                    std.Overflow { .. } => fail CliError { message: "overflow --panels '$ps'" },
+                }
+                if pn == 0u64 { fail CliError { message: "--panels must be nonzero" } }
+                panels_explicit = .Some(pn)
+            }
+        },
+        .None => (),
+    }
+
+    let color: ColorWhen = match color_set {
+        .Some(c) => c,
+        .None => if plain { ColorWhen.Never } else { ColorWhen.Always },
+    }
+    let border: BorderStyle = match border_set {
+        .Some(b) => b,
+        .None => if plain { BorderStyle.None } else { BorderStyle.Unicode },
+    }
+
+    CliOptions {
+        action: CliAction.Run,
+        file,
+        length,
+        skip,
+        no_squeezing,
+        color,
+        border,
+        plain,
+        no_characters,
+        character_table,
+        color_scheme,
+        no_position,
+        display_offset: disp_po.value,
+        panels_auto,
+        panels_explicit,
+        group_size,
+        endianness,
+        base,
+        terminal_width,
+        include_mode,
+    }
+}
+
+pub fn format_color_table(palette: Palette) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("hexyl color reference:\n\n")
+    out.push_str(palette.null_seq)
+    out.push_str("⋄ NULL bytes (0x00)\n")
+    out.push_str(COLOR_RESET)
+    out.push_str(palette.ascii_printable_seq)
+    out.push_str("a ASCII printable characters (0x20 - 0x7E)\n")
+    out.push_str(COLOR_RESET)
+    out.push_str(palette.ascii_whitespace_seq)
+    out.push_str("_ ASCII whitespace (0x09 - 0x0D, 0x20)\n")
+    out.push_str(COLOR_RESET)
+    out.push_str(palette.ascii_other_seq)
+    out.push_str("• ASCII control characters (except NULL and whitespace)\n")
+    out.push_str(COLOR_RESET)
+    out.push_str(palette.nonascii_seq)
+    out.push_str("× Non-ASCII bytes (0x80 - 0xFF)\n")
+    out.push_str(COLOR_RESET)
+    move out
+}
