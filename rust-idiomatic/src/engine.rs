@@ -483,6 +483,8 @@ pub struct PackedColorTables {
     pub chr_col: [[u8; 8]; 256],
     pub chr_pln: [[u8; 8]; 256],
     pub chr_len: [u8; 256],
+    /// Pre-encoded UTF-8 glyphs ([b0, b1, b2, len]) for the active CharacterTable.
+    pub glyphs: [[u8; 4]; 256],
 }
 
 impl PackedColorTables {
@@ -514,6 +516,18 @@ impl PackedColorTables {
                 chr_len[b] = ce[3];
             }
         }
+        let mut glyphs = CHAR_DEFAULT_BYTES;
+        if cfg.character_table != CharacterTable::Default {
+            for b in 0..256 {
+                let mut tmp = [0u8; 4];
+                let s = byte_to_char(b as u8, cfg.character_table).encode_utf8(&mut tmp);
+                let sb = s.as_bytes();
+                let mut entry = [0u8; 4];
+                entry[..sb.len()].copy_from_slice(sb);
+                entry[3] = sb.len() as u8;
+                glyphs[b] = entry;
+            }
+        }
         Self {
             all_five,
             hex_col,
@@ -521,7 +535,33 @@ impl PackedColorTables {
             chr_col,
             chr_pln,
             chr_len,
+            glyphs,
         }
+    }
+}
+
+#[inline(always)]
+fn emit_panel_5(
+    dst: &mut [u8],
+    lp: &mut usize,
+    bytes: &[u8],
+    cids: &[u8],
+    col_tbl: &[[u8; 8]; 256],
+    pln_tbl: &[[u8; 8]; 256],
+    base_lens: Option<&[u8; 256]>,
+) {
+    let b0 = bytes[0] as usize;
+    dst[*lp..*lp + 8].copy_from_slice(&col_tbl[b0]);
+    *lp += base_lens.map_or(3, |l| l[b0] as usize) + 5;
+    let mut prev = cids[0];
+    for i in 1..8 {
+        let b = bytes[i] as usize;
+        let c = cids[i];
+        let d = c != prev;
+        prev = c;
+        let w = if d { &col_tbl[b] } else { &pln_tbl[b] };
+        dst[*lp..*lp + 8].copy_from_slice(w);
+        *lp += base_lens.map_or(3, |l| l[b] as usize) + (d as usize) * 5;
     }
 }
 
@@ -742,77 +782,13 @@ fn format_chunk_fast_color_simd<S: Simd>(
             for i in 0..16 {
                 cids[i] = byte_id[line[i] as usize];
             }
-
-            // Hex panel 0 (bytes 0..8)
-            {
-                let b0 = line[0] as usize;
-                dst[lp..lp + 8].copy_from_slice(&tables.hex_col[b0]);
-                lp += 8;
-                let mut prev = cids[0];
-                for i in 1..8 {
-                    let b = line[i] as usize;
-                    let c = cids[i];
-                    let d = c != prev;
-                    prev = c;
-                    let w = if d { &tables.hex_col[b] } else { &tables.hex_pln[b] };
-                    dst[lp..lp + 8].copy_from_slice(w);
-                    lp += 3 + (d as usize) * 5;
-                }
-            }
+            emit_panel_5(dst, &mut lp, &line[0..8], &cids[0..8], &tables.hex_col, &tables.hex_pln, None);
             put_slice(dst, &mut lp, RESET_SPACE_INNER);
-
-            // Hex panel 1 (bytes 8..16)
-            {
-                let b8 = line[8] as usize;
-                dst[lp..lp + 8].copy_from_slice(&tables.hex_col[b8]);
-                lp += 8;
-                let mut prev = cids[8];
-                for i in 9..16 {
-                    let b = line[i] as usize;
-                    let c = cids[i];
-                    let d = c != prev;
-                    prev = c;
-                    let w = if d { &tables.hex_col[b] } else { &tables.hex_pln[b] };
-                    dst[lp..lp + 8].copy_from_slice(w);
-                    lp += 3 + (d as usize) * 5;
-                }
-            }
+            emit_panel_5(dst, &mut lp, &line[8..16], &cids[8..16], &tables.hex_col, &tables.hex_pln, None);
             put_slice(dst, &mut lp, RESET_SPACE_OUTER);
-
-            // Char panel 0 (bytes 0..8)
-            {
-                let b0 = line[0] as usize;
-                dst[lp..lp + 8].copy_from_slice(&tables.chr_col[b0]);
-                lp += tables.chr_len[b0] as usize + 5;
-                let mut prev = cids[0];
-                for i in 1..8 {
-                    let b = line[i] as usize;
-                    let c = cids[i];
-                    let d = c != prev;
-                    prev = c;
-                    let w = if d { &tables.chr_col[b] } else { &tables.chr_pln[b] };
-                    dst[lp..lp + 8].copy_from_slice(w);
-                    lp += tables.chr_len[b] as usize + (d as usize) * 5;
-                }
-            }
+            emit_panel_5(dst, &mut lp, &line[0..8], &cids[0..8], &tables.chr_col, &tables.chr_pln, Some(&tables.chr_len));
             put_slice(dst, &mut lp, RESET_INNER);
-
-            // Char panel 1 (bytes 8..16)
-            {
-                let b8 = line[8] as usize;
-                dst[lp..lp + 8].copy_from_slice(&tables.chr_col[b8]);
-                lp += tables.chr_len[b8] as usize + 5;
-                let mut prev = cids[8];
-                for i in 9..16 {
-                    let b = line[i] as usize;
-                    let c = cids[i];
-                    let d = c != prev;
-                    prev = c;
-                    let w = if d { &tables.chr_col[b] } else { &tables.chr_pln[b] };
-                    dst[lp..lp + 8].copy_from_slice(w);
-                    lp += tables.chr_len[b] as usize + (d as usize) * 5;
-                }
-            }
+            emit_panel_5(dst, &mut lp, &line[8..16], &cids[8..16], &tables.chr_col, &tables.chr_pln, Some(&tables.chr_len));
             put_slice(dst, &mut lp, RESET_OUTER_NL);
         } else {
             // Custom short ANSI codes != 5 bytes
@@ -998,6 +974,7 @@ pub fn format_general_line(
     line: &[u8],
     offset: u64,
     cfg: &FormatConfig,
+    tables: &PackedColorTables,
     is_squeeze_star: bool,
     out: &mut [u8],
 ) -> usize {
@@ -1062,9 +1039,8 @@ pub fn format_general_line(
                 if cfg.show_color {
                     put_slice(out, &mut pos, cfg.palette.offset.as_slice());
                 }
-                let mut ch_buf = [0u8; 4];
-                let s = byte_to_char(b'*', cfg.character_table).encode_utf8(&mut ch_buf);
-                put_slice(out, &mut pos, s.as_bytes());
+                let e = tables.glyphs[b'*' as usize];
+                put_slice(out, &mut pos, &e[..e[3] as usize]);
                 if cfg.show_color {
                     put_slice(out, &mut pos, COLOR_RESET_BYTES);
                 }
@@ -1093,7 +1069,6 @@ pub fn format_general_line(
     // 3. Char panel
     if cfg.show_char_panel {
         curr_color = None;
-        let mut ch_buf = [0u8; 4];
         for i in 0..line_bytes {
             if i < n {
                 let b = line[i];
@@ -1104,8 +1079,9 @@ pub fn format_general_line(
                         curr_color = Some(col);
                     }
                 }
-                let s = byte_to_char(b, cfg.character_table).encode_utf8(&mut ch_buf);
-                put_slice(out, &mut pos, s.as_bytes());
+                let e = tables.glyphs[b as usize];
+                out[pos..pos + 4].copy_from_slice(&e);
+                pos += e[3] as usize;
             } else {
                 out[pos] = b' ';
                 pos += 1;
@@ -1194,8 +1170,14 @@ pub fn format_full_lines(
         let line = &input[pos..pos + line_len];
         if sq == Squeezer::Print {
             if is_all_byte(line, sq_byte) {
-                out_pos +=
-                    format_general_line(&[], base_offset + pos as u64, cfg, true, &mut out[out_pos..]);
+                out_pos += format_general_line(
+                    &[],
+                    base_offset + pos as u64,
+                    cfg,
+                    tables,
+                    true,
+                    &mut out[out_pos..],
+                );
                 sq = Squeezer::Delete;
                 pos += line_len;
                 continue;
@@ -1208,6 +1190,7 @@ pub fn format_full_lines(
             line,
             base_offset + pos as u64,
             cfg,
+            tables,
             false,
             &mut out[out_pos..],
         );

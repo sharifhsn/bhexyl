@@ -33,20 +33,6 @@ impl ColorSeq {
     pub fn as_slice(&self) -> &[u8] {
         &self.bytes[..self.len as usize]
     }
-
-    #[inline(always)]
-    pub fn as_u64(&self) -> u64 {
-        u64::from_le_bytes([
-            self.bytes[0],
-            self.bytes[1],
-            self.bytes[2],
-            self.bytes[3],
-            self.bytes[4],
-            self.bytes[5],
-            self.bytes[6],
-            self.bytes[7],
-        ])
-    }
 }
 
 #[derive(Copy, Clone)]
@@ -59,7 +45,6 @@ pub struct ColorPalette {
     pub nonascii: ColorSeq,
     /// Deduplicated color sequences (up to 5 for Default scheme)
     pub seqs: [ColorSeq; 5],
-    pub seq_u64: [u64; 5],
     pub seq_len: [u8; 5],
     /// Maps each byte 0..=255 to its deduplicated color ID in 0..5
     pub byte_id: [u8; 256],
@@ -110,11 +95,9 @@ impl ColorPalette {
             }
         }
 
-        let mut seq_u64 = [0u64; 5];
         let mut seq_len = [0u8; 5];
         let mut all_short = offset.len <= 8;
         for u in 0..unique {
-            seq_u64[u] = seqs[u].as_u64();
             seq_len[u] = seqs[u].len;
             if seqs[u].len > 8 {
                 all_short = false;
@@ -148,7 +131,6 @@ impl ColorPalette {
             ascii_other,
             nonascii,
             seqs,
-            seq_u64,
             seq_len,
             byte_id,
             all_short,

@@ -12,7 +12,7 @@ use hexyl::colors::{ColorPalette, COLOR_RESET_BYTES};
 use hexyl::engine::{
     Base, BorderStyle, CharacterTable, ColorScheme, Endianness, FormatConfig,
 };
-use hexyl::runner::{default_io_mode, run_include, run_regular_file, run_streaming};
+use hexyl::runner::{run_include, run_regular_file, run_streaming};
 use hexyl::{palette_from_env, Input};
 use lexopt::prelude::*;
 use terminal_size::terminal_size;
@@ -573,24 +573,25 @@ fn run() -> Result<(), (i32, String)> {
     }
 
     // Parse block_size
-    if let Some(hex_num) = try_parse_as_hex_number(&opt.block_size) {
-        return match hex_num.ok().and_then(PositiveI64::new) {
-            Some(_) => Ok(()),
-            None => Err((1, "block size argument must be positive".to_string())),
-        };
-    }
-    let (bs_num, bs_unit) = extract_num_and_unit_from(&opt.block_size)
-        .map_err(|_| (1, "failed to parse --block-size".to_string()))?;
-    if let Unit::Block { .. } = bs_unit {
-        return Err((
-            1,
-            "can not use 'block(s)' as a unit to specify block size".to_string(),
-        ));
-    }
-    let block_size = bs_num
-        .checked_mul(bs_unit.get_multiplier())
-        .and_then(PositiveI64::new)
-        .ok_or_else(|| (1, "block size argument must be positive".to_string()))?;
+    let block_size = if let Some(hex_num) = try_parse_as_hex_number(&opt.block_size) {
+        hex_num
+            .ok()
+            .and_then(PositiveI64::new)
+            .ok_or_else(|| (1, "block size argument must be positive".to_string()))?
+    } else {
+        let (bs_num, bs_unit) = extract_num_and_unit_from(&opt.block_size)
+            .map_err(|_| (1, "failed to parse --block-size".to_string()))?;
+        if let Unit::Block { .. } = bs_unit {
+            return Err((
+                1,
+                "can not use 'block(s)' as a unit to specify block size".to_string(),
+            ));
+        }
+        bs_num
+            .checked_mul(bs_unit.get_multiplier())
+            .and_then(PositiveI64::new)
+            .ok_or_else(|| (1, "block size argument must be positive".to_string()))?
+    };
 
     let skip_arg = opt
         .skip
@@ -774,7 +775,6 @@ fn run() -> Result<(), (i32, String)> {
                         limit,
                         skip_offset + display_offset,
                         &cfg,
-                        default_io_mode(),
                     )
                 } else {
                     run_streaming(input, limit, skip_offset + display_offset, &cfg)

@@ -4,6 +4,10 @@ namespace bhexyl
 pub const OUT_FLUSH_THRESHOLD: u64 = 245760u64
 pub const OUT_BUF_CAP: u64 = 262144u64
 
+/// Strict memory bounds for parallel `pread` batching (prevents RSS blowups on wide modes).
+priv const MAX_BATCH_OUT_BYTES: u64 = 16777216u64
+priv const TARGET_SLOT_OUT_BYTES: u64 = 524288u64
+
 /// Sentinel meaning no foreground color is currently active.
 priv const NO_COLOR_ID: u16 = 65535u16
 
@@ -55,6 +59,19 @@ priv fn panel_sz(base_digits: u64, group_size: u64) -> u64 {
     let group_sz: u64 = base_digits * group_size + 1u64
     let groups_per_panel: u64 = 8u64 / group_size
     1u64 + group_sz * groups_per_panel
+}
+
+priv fn max_line_bytes(cfg: Config) -> u64 {
+    let total_bytes: u64 = 8u64 * cfg.panels
+    let dwidth: u64 = base_digit_width(cfg.base)
+    if !cfg.show_color && cfg.panels == 2u64 && cfg.base == Base.Hexadecimal && cfg.group_size == 1u64 {
+        return 160u64
+    }
+    if cfg.show_color && cfg.panels == 2u64 && cfg.base == Base.Hexadecimal && cfg.group_size == 1u64 && cfg.color_scheme == ColorScheme.Default {
+        return 384u64
+    }
+    let col_overhead: u64 = if cfg.show_color { 24u64 } else { 0u64 }
+    128u64 + total_bytes * (dwidth + 6u64 + col_overhead * 2u64)
 }
 
 priv fn push_repeat_str(mut out: std.bytes.Bytes, s: str, n: u64) {
@@ -122,105 +139,6 @@ priv fn sanitize_c_ident(name: str) -> std.bytes.Bytes {
     res
 }
 
-@inline(always)
-@overflow(wrap)
-priv fn put_sep(mut dst: [u8], w: u64, b0: u8, b1: u8, b2: u8, slen: u64) -> u64 {
-    dst[w] = b0
-    if slen == 1u64 {
-        return w + 1u64
-    }
-    dst[w + 1u64] = b1
-    dst[w + 2u64] = b2
-    w + 3u64
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn put_reset5(mut dst: [u8], w: u64) -> u64 {
-    dst[w] = 0x1bu8
-    dst[w + 1u64] = '['
-    dst[w + 2u64] = '3'
-    dst[w + 3u64] = '9'
-    dst[w + 4u64] = 'm'
-    w + 5u64
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn put_offset_fast(mut dst: [u8], w0: u64, val: u64) -> u64 {
-    let w: u64 = w0
-    if val > 0xffffffffu64 {
-        let b0: u8 = ((val >> 56u64) & 0xffu64).to_u8()
-        let b1: u8 = ((val >> 48u64) & 0xffu64).to_u8()
-        let b2: u8 = ((val >> 40u64) & 0xffu64).to_u8()
-        let b3: u8 = ((val >> 32u64) & 0xffu64).to_u8()
-        let started: bool = false
-        if b0 != 0u8 {
-            dst[w] = HEX_DIGITS[(b0 >> 4u8).to_u64()]
-            dst[w + 1u64] = HEX_DIGITS[(b0 & 0x0fu8).to_u64()]
-            w += 2u64
-            started = true
-        }
-        if started || b1 != 0u8 {
-            dst[w] = HEX_DIGITS[(b1 >> 4u8).to_u64()]
-            dst[w + 1u64] = HEX_DIGITS[(b1 & 0x0fu8).to_u64()]
-            w += 2u64
-            started = true
-        }
-        if started || b2 != 0u8 {
-            dst[w] = HEX_DIGITS[(b2 >> 4u8).to_u64()]
-            dst[w + 1u64] = HEX_DIGITS[(b2 & 0x0fu8).to_u64()]
-            w += 2u64
-            started = true
-        }
-        if started || b3 != 0u8 {
-            dst[w] = HEX_DIGITS[(b3 >> 4u8).to_u64()]
-            dst[w + 1u64] = HEX_DIGITS[(b3 & 0x0fu8).to_u64()]
-            w += 2u64
-        }
-    }
-    let lo: u32 = val.to_u32()
-    dst[w] = HEX_DIGITS[((lo >> 28u32) & 0x0fu32).to_u64()]
-    dst[w + 1u64] = HEX_DIGITS[((lo >> 24u32) & 0x0fu32).to_u64()]
-    dst[w + 2u64] = HEX_DIGITS[((lo >> 20u32) & 0x0fu32).to_u64()]
-    dst[w + 3u64] = HEX_DIGITS[((lo >> 16u32) & 0x0fu32).to_u64()]
-    dst[w + 4u64] = HEX_DIGITS[((lo >> 12u32) & 0x0fu32).to_u64()]
-    dst[w + 5u64] = HEX_DIGITS[((lo >> 8u32) & 0x0fu32).to_u64()]
-    dst[w + 6u64] = HEX_DIGITS[((lo >> 4u32) & 0x0fu32).to_u64()]
-    dst[w + 7u64] = HEX_DIGITS[(lo & 0x0fu32).to_u64()]
-    w + 8u64
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn put_glyph(mut dst: [u8], w: u64, g_utf8: [u8], g_len: [u8], b: u64) -> u64 {
-    let go: u64 = b << 2u64
-    dst[w] = g_utf8[go]
-    dst[w + 1u64] = g_utf8[go + 1u64]
-    dst[w + 2u64] = g_utf8[go + 2u64]
-    dst[w + 3u64] = g_utf8[go + 3u64]
-    w + g_len[b].to_u64()
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn put_seq(mut dst: [u8], w: u64, seq_b: [u8], so: u64, sl: u64) -> u64 {
-    if sl == 5u64 {
-        dst[w] = seq_b[so]
-        dst[w + 1u64] = seq_b[so + 1u64]
-        dst[w + 2u64] = seq_b[so + 2u64]
-        dst[w + 3u64] = seq_b[so + 3u64]
-        dst[w + 4u64] = seq_b[so + 4u64]
-        return w + 5u64
-    }
-    let k: u64 = 0u64
-    while k < sl {
-        dst[w + k] = seq_b[so + k]
-        k += 1u64
-    }
-    w + sl
-}
-
 /// SIMD 16-byte equality check: true iff all 16 bytes at `data[off..off+16]` equal `b`.
 @inline(always)
 priv fn row16_all_eq(data: [u8], off: u64, b: u8) -> bool {
@@ -229,10 +147,20 @@ priv fn row16_all_eq(data: [u8], off: u64, b: u8) -> bool {
     std.simd.boolx16.bitmask(v == s) == 0xffffu32
 }
 
-/// Checks if all `len` bytes in `data[off..off+len]` equal `byte`.
+/// SIMD-accelerated general row equality check for any `len` (8, 16, 24, 32, ...).
 @inline(always)
 priv fn row_all_eq(data: [u8], off: u64, len: u64, byte: u8) -> bool {
     let i: u64 = 0u64
+    if len >= 16u64 {
+        let s: simd<u8, 16> = std.simd.u8x16.splat(byte)
+        while i + 16u64 <= len {
+            let v: simd<u8, 16> = std.simd.u8x16.load_slice(data, off + i)
+            if std.simd.boolx16.bitmask(v == s) != 0xffffu32 {
+                return false
+            }
+            i += 16u64
+        }
+    }
     while i < len {
         if data[off + i] != byte {
             return false
@@ -242,8 +170,30 @@ priv fn row_all_eq(data: [u8], off: u64, len: u64, byte: u8) -> bool {
     true
 }
 
-/// Copies `n` bytes from `src` (length >= n + 32) into `dst[w..]` using 32-byte AVX2 vector stores.
-/// Requires `w + n + 32 <= dst.len` (guaranteed by `row_margin`).
+/// Dual-AVX2 64-byte/iter squeeze skipper for any `row_bytes`.
+@inline(always)
+priv fn skip_uniform_rows(data: [u8], pos0: u64, full_end: u64, row_bytes: u64, sqb: u8) -> u64 {
+    let scan: u64 = pos0
+    let vsq: simd<u8, 32> = std.simd.u8x32.splat(sqb)
+    while scan + 64u64 <= full_end {
+        let v0: simd<u8, 32> = std.simd.u8x32.load_slice(data, scan)
+        let v1: simd<u8, 32> = std.simd.u8x32.load_slice(data, scan + 32u64)
+        let m0: u32 = std.simd.boolx32.bitmask(v0 == vsq)
+        let m1: u32 = std.simd.boolx32.bitmask(v1 == vsq)
+        if (m0 & m1) == 0xffffffffu32 {
+            scan += 64u64
+        } else {
+            break
+        }
+    }
+    let pos: u64 = pos0 + ((scan - pos0) / row_bytes) * row_bytes
+    while pos + row_bytes <= full_end && row_all_eq(data, pos, row_bytes, sqb) {
+        pos += row_bytes
+    }
+    pos
+}
+
+/// Copies `n` bytes from `src` (length >= n + 32) into `dst[w..]` using 32-byte AVX2 stores.
 @inline(always)
 @overflow(wrap)
 priv fn copy_row_avx2(mut dst: [u8], w: u64, src: [u8], n: u64) -> u64 {
@@ -256,8 +206,19 @@ priv fn copy_row_avx2(mut dst: [u8], w: u64, src: [u8], n: u64) -> u64 {
     w + n
 }
 
-/// Ultra-fast 16-byte row formatter for canonical Unicode-border, position+char, NO-color layout.
-/// Reuses a caller-owned 160-byte template `row` (so borders and spaces are NEVER re-initialized!).
+priv fn all_seqs_len5(seq_len: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < seq_len.len {
+        if seq_len[i] != 5u8 {
+            return false
+        }
+        i += 1u64
+    }
+    seq_len.len > 0u64
+}
+
+/// Fast 16-byte row formatter for canonical Unicode-border, position+char, NO-color layout.
+/// Reuses a caller-owned 160-byte stack template (borders & spaces are pre-initialized once).
 @inline(always)
 @overflow(wrap)
 priv fn fmt_row16_nocolor_canon(
@@ -340,8 +301,9 @@ priv fn fmt_row16_nocolor_canon(
     copy_row_avx2(mut dst, w0, row, r + 4u64)
 }
 
-/// Ultra-fast stack-buffered 5-byte-color row formatter for canonical Unicode-border layout.
-/// Formats into a 352-byte stack buffer (zero `dst` bounds checks per byte!), then AVX2-copies out.
+/// Fast 5-byte-color row formatter for canonical Unicode-border layout.
+/// Includes a single-color SIMD fast path for all-graphic-ASCII rows and a branchless
+/// 5-byte ANSI path for general binary rows, writing to a 352-byte stack buffer then AVX2-copying.
 @inline(always)
 @overflow(wrap)
 priv fn fmt_row16_color5_canon(
@@ -356,9 +318,9 @@ priv fn fmt_row16_color5_canon(
     g_sp: [u8],
     cids: [u16],
     seq_b: [u8],
-    off_cid: u64,
+    ascii_direct: bool,
 ) -> u64 {
-    // Prefix: │ + offset_color(5) + offset(8) + \x1b[39m(5) + │ = 24 bytes (template has │, offset_color, \x1b[39m, │ pre-filled!)
+    // Prefix: │ + offset_color(5) + offset(8) + \x1b[39m(5) + │ = 24 bytes (pre-filled in crow)
     let lo: u32 = disp_off.to_u32()
     crow[8u64] = HEX_DIGITS[((lo >> 28u32) & 0x0fu32).to_u64()]
     crow[9u64] = HEX_DIGITS[((lo >> 24u32) & 0x0fu32).to_u64()]
@@ -371,10 +333,58 @@ priv fn fmt_row16_color5_canon(
 
     let v16: simd<u8, 16> = std.simd.u8x16.load_slice(data, off)
     let b: [u8; 16] = std.simd.u8x16.to_array(v16)
+
+    // Single-color SIMD fast path: all 16 bytes are graphic ASCII (0x21..=0x7e)
+    if ascii_direct && std.simd.boolx16.bitmask(std.simd.u8x16.in_range(v16, 0x21u8, 0x7eu8)) == 0xffffu32 {
+        let pso: u64 = cids[65u64].to_u64() * 5u64
+        let s0: u8 = seq_b[pso]; let s1: u8 = seq_b[pso + 1u64]; let s2: u8 = seq_b[pso + 2u64]
+        let s3: u8 = seq_b[pso + 3u64]; let s4: u8 = seq_b[pso + 4u64]
+        let r: u64 = 24u64
+        // Panel 0 hex
+        crow[r] = ' '; crow[r + 1u64] = s0; crow[r + 2u64] = s1; crow[r + 3u64] = s2; crow[r + 4u64] = s3; crow[r + 5u64] = s4
+        r += 6u64
+        let i: u64 = 0u64
+        while i < 8u64 {
+            if i > 0u64 { crow[r] = ' '; r += 1u64 }
+            let bv: u64 = b[i].to_u64()
+            crow[r] = HEX_DIGITS[bv >> 4u64]; crow[r + 1u64] = HEX_DIGITS[bv & 0x0fu64]
+            r += 2u64
+            i += 1u64
+        }
+        crow[r] = 0x1bu8; crow[r + 1u64] = '['; crow[r + 2u64] = '3'; crow[r + 3u64] = '9'; crow[r + 4u64] = 'm'
+        crow[r + 5u64] = ' '; crow[r + 6u64] = 0xe2u8; crow[r + 7u64] = 0x94u8; crow[r + 8u64] = 0x8au8
+        r += 9u64
+        // Panel 1 hex
+        crow[r] = ' '; crow[r + 1u64] = s0; crow[r + 2u64] = s1; crow[r + 3u64] = s2; crow[r + 4u64] = s3; crow[r + 5u64] = s4
+        r += 6u64
+        while i < 16u64 {
+            if i > 8u64 { crow[r] = ' '; r += 1u64 }
+            let bv: u64 = b[i].to_u64()
+            crow[r] = HEX_DIGITS[bv >> 4u64]; crow[r + 1u64] = HEX_DIGITS[bv & 0x0fu64]
+            r += 2u64
+            i += 1u64
+        }
+        crow[r] = 0x1bu8; crow[r + 1u64] = '['; crow[r + 2u64] = '3'; crow[r + 3u64] = '9'; crow[r + 4u64] = 'm'
+        crow[r + 5u64] = ' '; crow[r + 6u64] = 0xe2u8; crow[r + 7u64] = 0x94u8; crow[r + 8u64] = 0x82u8
+        r += 9u64
+        // Char panel 0
+        crow[r] = s0; crow[r + 1u64] = s1; crow[r + 2u64] = s2; crow[r + 3u64] = s3; crow[r + 4u64] = s4
+        crow[r + 5u64] = b[0u64]; crow[r + 6u64] = b[1u64]; crow[r + 7u64] = b[2u64]; crow[r + 8u64] = b[3u64]
+        crow[r + 9u64] = b[4u64]; crow[r + 10u64] = b[5u64]; crow[r + 11u64] = b[6u64]; crow[r + 12u64] = b[7u64]
+        crow[r + 13u64] = 0x1bu8; crow[r + 14u64] = '['; crow[r + 15u64] = '3'; crow[r + 16u64] = '9'; crow[r + 17u64] = 'm'
+        crow[r + 18u64] = 0xe2u8; crow[r + 19u64] = 0x94u8; crow[r + 20u64] = 0x8au8
+        r += 21u64
+        // Char panel 1
+        crow[r] = s0; crow[r + 1u64] = s1; crow[r + 2u64] = s2; crow[r + 3u64] = s3; crow[r + 4u64] = s4
+        crow[r + 5u64] = b[8u64]; crow[r + 6u64] = b[9u64]; crow[r + 7u64] = b[10u64]; crow[r + 8u64] = b[11u64]
+        crow[r + 9u64] = b[12u64]; crow[r + 10u64] = b[13u64]; crow[r + 11u64] = b[14u64]; crow[r + 12u64] = b[15u64]
+        crow[r + 13u64] = 0x1bu8; crow[r + 14u64] = '['; crow[r + 15u64] = '3'; crow[r + 16u64] = '9'; crow[r + 17u64] = 'm'
+        crow[r + 18u64] = 0xe2u8; crow[r + 19u64] = 0x94u8; crow[r + 20u64] = 0x82u8; crow[r + 21u64] = '\n'
+        return copy_row_avx2(mut dst, w0, crow, r + 22u64)
+    }
+
     let r: u64 = 24u64
     let curr: u64 = 65535u64
-
-    // Panel 0 hex (bytes 0..8)
     let i: u64 = 0u64
     while i < 8u64 {
         let bv: u64 = b[i].to_u64()
@@ -382,15 +392,11 @@ priv fn fmt_row16_color5_canon(
         r += 1u64
         let cid: u64 = cids[bv].to_u64()
         let so: u64 = cid * 5u64
-        crow[r] = seq_b[so]
-        crow[r + 1u64] = seq_b[so + 1u64]
-        crow[r + 2u64] = seq_b[so + 2u64]
-        crow[r + 3u64] = seq_b[so + 3u64]
-        crow[r + 4u64] = seq_b[so + 4u64]
+        crow[r] = seq_b[so]; crow[r + 1u64] = seq_b[so + 1u64]; crow[r + 2u64] = seq_b[so + 2u64]
+        crow[r + 3u64] = seq_b[so + 3u64]; crow[r + 4u64] = seq_b[so + 4u64]
         r += if curr != cid { 5u64 } else { 0u64 }
         curr = cid
-        crow[r] = HEX_DIGITS[bv >> 4u64]
-        crow[r + 1u64] = HEX_DIGITS[bv & 0x0fu64]
+        crow[r] = HEX_DIGITS[bv >> 4u64]; crow[r + 1u64] = HEX_DIGITS[bv & 0x0fu64]
         r += 2u64
         i += 1u64
     }
@@ -399,22 +405,17 @@ priv fn fmt_row16_color5_canon(
     r += 9u64
     curr = 65535u64
 
-    // Panel 1 hex (bytes 8..16)
     while i < 16u64 {
         let bv: u64 = b[i].to_u64()
         crow[r] = ' '
         r += 1u64
         let cid: u64 = cids[bv].to_u64()
         let so: u64 = cid * 5u64
-        crow[r] = seq_b[so]
-        crow[r + 1u64] = seq_b[so + 1u64]
-        crow[r + 2u64] = seq_b[so + 2u64]
-        crow[r + 3u64] = seq_b[so + 3u64]
-        crow[r + 4u64] = seq_b[so + 4u64]
+        crow[r] = seq_b[so]; crow[r + 1u64] = seq_b[so + 1u64]; crow[r + 2u64] = seq_b[so + 2u64]
+        crow[r + 3u64] = seq_b[so + 3u64]; crow[r + 4u64] = seq_b[so + 4u64]
         r += if curr != cid { 5u64 } else { 0u64 }
         curr = cid
-        crow[r] = HEX_DIGITS[bv >> 4u64]
-        crow[r + 1u64] = HEX_DIGITS[bv & 0x0fu64]
+        crow[r] = HEX_DIGITS[bv >> 4u64]; crow[r + 1u64] = HEX_DIGITS[bv & 0x0fu64]
         r += 2u64
         i += 1u64
     }
@@ -423,414 +424,45 @@ priv fn fmt_row16_color5_canon(
     r += 9u64
     curr = 65535u64
 
-    // Char panel 0 (bytes 0..8)
     let j: u64 = 0u64
     while j < 8u64 {
         let bv: u64 = b[j].to_u64()
         let cid: u64 = cids[bv].to_u64()
-        let need_c: bool = (g_sp[bv] == 0u8) && (curr != cid)
+        let need_c: bool = curr != cid
         let so: u64 = cid * 5u64
-        crow[r] = seq_b[so]
-        crow[r + 1u64] = seq_b[so + 1u64]
-        crow[r + 2u64] = seq_b[so + 2u64]
-        crow[r + 3u64] = seq_b[so + 3u64]
-        crow[r + 4u64] = seq_b[so + 4u64]
+        crow[r] = seq_b[so]; crow[r + 1u64] = seq_b[so + 1u64]; crow[r + 2u64] = seq_b[so + 2u64]
+        crow[r + 3u64] = seq_b[so + 3u64]; crow[r + 4u64] = seq_b[so + 4u64]
         r += if need_c { 5u64 } else { 0u64 }
-        curr = if need_c { cid } else { curr }
+        curr = cid
         let go: u64 = bv << 2u64
-        crow[r] = g_utf8[go]
-        crow[r + 1u64] = g_utf8[go + 1u64]
-        crow[r + 2u64] = g_utf8[go + 2u64]
-        crow[r + 3u64] = g_utf8[go + 3u64]
+        crow[r] = g_utf8[go]; crow[r + 1u64] = g_utf8[go + 1u64]
+        crow[r + 2u64] = g_utf8[go + 2u64]; crow[r + 3u64] = g_utf8[go + 3u64]
         r += g_len[bv].to_u64()
         j += 1u64
     }
-    if curr != 65535u64 {
-        crow[r] = 0x1bu8; crow[r + 1u64] = '['; crow[r + 2u64] = '3'; crow[r + 3u64] = '9'; crow[r + 4u64] = 'm'
-        r += 5u64
-        curr = 65535u64
-    }
-    crow[r] = 0xe2u8; crow[r + 1u64] = 0x94u8; crow[r + 2u64] = 0x8au8
-    r += 3u64
+    crow[r] = 0x1bu8; crow[r + 1u64] = '['; crow[r + 2u64] = '3'; crow[r + 3u64] = '9'; crow[r + 4u64] = 'm'
+    crow[r + 5u64] = 0xe2u8; crow[r + 6u64] = 0x94u8; crow[r + 7u64] = 0x8au8
+    r += 8u64
+    curr = 65535u64
 
-    // Char panel 1 (bytes 8..16)
     while j < 16u64 {
         let bv: u64 = b[j].to_u64()
         let cid: u64 = cids[bv].to_u64()
-        let need_c: bool = (g_sp[bv] == 0u8) && (curr != cid)
+        let need_c: bool = curr != cid
         let so: u64 = cid * 5u64
-        crow[r] = seq_b[so]
-        crow[r + 1u64] = seq_b[so + 1u64]
-        crow[r + 2u64] = seq_b[so + 2u64]
-        crow[r + 3u64] = seq_b[so + 3u64]
-        crow[r + 4u64] = seq_b[so + 4u64]
+        crow[r] = seq_b[so]; crow[r + 1u64] = seq_b[so + 1u64]; crow[r + 2u64] = seq_b[so + 2u64]
+        crow[r + 3u64] = seq_b[so + 3u64]; crow[r + 4u64] = seq_b[so + 4u64]
         r += if need_c { 5u64 } else { 0u64 }
-        curr = if need_c { cid } else { curr }
+        curr = cid
         let go: u64 = bv << 2u64
-        crow[r] = g_utf8[go]
-        crow[r + 1u64] = g_utf8[go + 1u64]
-        crow[r + 2u64] = g_utf8[go + 2u64]
-        crow[r + 3u64] = g_utf8[go + 3u64]
+        crow[r] = g_utf8[go]; crow[r + 1u64] = g_utf8[go + 1u64]
+        crow[r + 2u64] = g_utf8[go + 2u64]; crow[r + 3u64] = g_utf8[go + 3u64]
         r += g_len[bv].to_u64()
         j += 1u64
     }
-    if curr != 65535u64 {
-        crow[r] = 0x1bu8; crow[r + 1u64] = '['; crow[r + 2u64] = '3'; crow[r + 3u64] = '9'; crow[r + 4u64] = 'm'
-        r += 5u64
-    }
-    crow[r] = 0xe2u8; crow[r + 1u64] = 0x94u8; crow[r + 2u64] = 0x82u8; crow[r + 3u64] = '\n'
-    copy_row_avx2(mut dst, w0, crow, r + 4u64)
-}
-
-/// Ultra-fast single 16-byte row formatter writing directly into `dst[w..]` with NO color.
-@inline(always)
-@overflow(wrap)
-priv fn fmt_row16_nocolor(
-    mut dst: [u8],
-    w0: u64,
-    data: [u8],
-    off: u64,
-    disp_off: u64,
-    show_pos: bool,
-    show_char: bool,
-    dig: [u8],
-    g_utf8: [u8],
-    g_len: [u8],
-    os0: u8, os1: u8, os2: u8, os_len: u64,
-    is0: u8, is1: u8, is2: u8, is_len: u64,
-) -> u64 {
-    let w: u64 = put_sep(mut dst, w0, os0, os1, os2, os_len)
-    if show_pos {
-        w = put_offset_fast(mut dst, w, disp_off)
-        w = put_sep(mut dst, w, os0, os1, os2, os_len)
-    }
-    // Panel 0 hex (bytes 0..8)
-    let i: u64 = 0u64
-    while i < 8u64 {
-        let b: u64 = data[off + i].to_u64()
-        dst[w] = ' '
-        dst[w + 1u64] = dig[b << 1u64]
-        dst[w + 2u64] = dig[(b << 1u64) + 1u64]
-        w += 3u64
-        i += 1u64
-    }
-    dst[w] = ' '
-    w += 1u64
-    w = put_sep(mut dst, w, is0, is1, is2, is_len)
-    // Panel 1 hex (bytes 8..16)
-    while i < 16u64 {
-        let b: u64 = data[off + i].to_u64()
-        dst[w] = ' '
-        dst[w + 1u64] = dig[b << 1u64]
-        dst[w + 2u64] = dig[(b << 1u64) + 1u64]
-        w += 3u64
-        i += 1u64
-    }
-    dst[w] = ' '
-    w += 1u64
-    w = put_sep(mut dst, w, os0, os1, os2, os_len)
-    if show_char {
-        let j: u64 = 0u64
-        while j < 8u64 {
-            w = put_glyph(mut dst, w, g_utf8, g_len, data[off + j].to_u64())
-            j += 1u64
-        }
-        w = put_sep(mut dst, w, is0, is1, is2, is_len)
-        while j < 16u64 {
-            w = put_glyph(mut dst, w, g_utf8, g_len, data[off + j].to_u64())
-            j += 1u64
-        }
-        w = put_sep(mut dst, w, os0, os1, os2, os_len)
-    }
-    dst[w] = '\n'
-    w + 1u64
-}
-
-/// Branchless 16-byte row formatter for 5-byte ANSI color palettes (default hexyl palette).
-@inline(always)
-@overflow(wrap)
-priv fn fmt_row16_color5(
-    mut dst: [u8],
-    w0: u64,
-    data: [u8],
-    off: u64,
-    disp_off: u64,
-    show_pos: bool,
-    show_char: bool,
-    border_none: bool,
-    dig: [u8],
-    g_utf8: [u8],
-    g_len: [u8],
-    g_sp: [u8],
-    cids: [u16],
-    seq_b: [u8],
-    off_cid: u64,
-    os0: u8, os1: u8, os2: u8, os_len: u64,
-    is0: u8, is1: u8, is2: u8, is_len: u64,
-) -> u64 {
-    let curr: u64 = 65535u64
-    let w: u64 = put_sep(mut dst, w0, os0, os1, os2, os_len)
-    if show_pos {
-        let oso: u64 = off_cid * 5u64
-        dst[w] = seq_b[oso]
-        dst[w + 1u64] = seq_b[oso + 1u64]
-        dst[w + 2u64] = seq_b[oso + 2u64]
-        dst[w + 3u64] = seq_b[oso + 3u64]
-        dst[w + 4u64] = seq_b[oso + 4u64]
-        w += 5u64
-        curr = off_cid
-        w = put_offset_fast(mut dst, w, disp_off)
-        if !border_none {
-            w = put_reset5(mut dst, w)
-            curr = 65535u64
-        }
-        w = put_sep(mut dst, w, os0, os1, os2, os_len)
-    }
-
-    // Panel 0 hex (bytes 0..8) — 100% branchless color switch!
-    let i: u64 = 0u64
-    while i < 8u64 {
-        let b: u64 = data[off + i].to_u64()
-        dst[w] = ' '
-        w += 1u64
-        let cid: u64 = cids[b].to_u64()
-        let so: u64 = cid * 5u64
-        dst[w] = seq_b[so]
-        dst[w + 1u64] = seq_b[so + 1u64]
-        dst[w + 2u64] = seq_b[so + 2u64]
-        dst[w + 3u64] = seq_b[so + 3u64]
-        dst[w + 4u64] = seq_b[so + 4u64]
-        w += if curr != cid { 5u64 } else { 0u64 }
-        curr = cid
-        dst[w] = dig[b << 1u64]
-        dst[w + 1u64] = dig[(b << 1u64) + 1u64]
-        w += 2u64
-        i += 1u64
-    }
-    if !border_none {
-        w = put_reset5(mut dst, w)
-        curr = 65535u64
-    }
-    dst[w] = ' '
-    w += 1u64
-    w = put_sep(mut dst, w, is0, is1, is2, is_len)
-
-    // Panel 1 hex (bytes 8..16) — 100% branchless color switch!
-    while i < 16u64 {
-        let b: u64 = data[off + i].to_u64()
-        dst[w] = ' '
-        w += 1u64
-        let cid: u64 = cids[b].to_u64()
-        let so: u64 = cid * 5u64
-        dst[w] = seq_b[so]
-        dst[w + 1u64] = seq_b[so + 1u64]
-        dst[w + 2u64] = seq_b[so + 2u64]
-        dst[w + 3u64] = seq_b[so + 3u64]
-        dst[w + 4u64] = seq_b[so + 4u64]
-        w += if curr != cid { 5u64 } else { 0u64 }
-        curr = cid
-        dst[w] = dig[b << 1u64]
-        dst[w + 1u64] = dig[(b << 1u64) + 1u64]
-        w += 2u64
-        i += 1u64
-    }
-    if !show_char || !border_none {
-        w = put_reset5(mut dst, w)
-        curr = 65535u64
-    }
-    dst[w] = ' '
-    w += 1u64
-    w = put_sep(mut dst, w, os0, os1, os2, os_len)
-
-    if show_char {
-        let j: u64 = 0u64
-        while j < 8u64 {
-            let b: u64 = data[off + j].to_u64()
-            let cid: u64 = cids[b].to_u64()
-            let need_c: bool = (g_sp[b] == 0u8) && (curr != cid)
-            let so: u64 = cid * 5u64
-            dst[w] = seq_b[so]
-            dst[w + 1u64] = seq_b[so + 1u64]
-            dst[w + 2u64] = seq_b[so + 2u64]
-            dst[w + 3u64] = seq_b[so + 3u64]
-            dst[w + 4u64] = seq_b[so + 4u64]
-            w += if need_c { 5u64 } else { 0u64 }
-            curr = if need_c { cid } else { curr }
-            w = put_glyph(mut dst, w, g_utf8, g_len, b)
-            j += 1u64
-        }
-        if !border_none && curr != 65535u64 {
-            w = put_reset5(mut dst, w)
-            curr = 65535u64
-        }
-        w = put_sep(mut dst, w, is0, is1, is2, is_len)
-
-        while j < 16u64 {
-            let b: u64 = data[off + j].to_u64()
-            let cid: u64 = cids[b].to_u64()
-            let need_c: bool = (g_sp[b] == 0u8) && (curr != cid)
-            let so: u64 = cid * 5u64
-            dst[w] = seq_b[so]
-            dst[w + 1u64] = seq_b[so + 1u64]
-            dst[w + 2u64] = seq_b[so + 2u64]
-            dst[w + 3u64] = seq_b[so + 3u64]
-            dst[w + 4u64] = seq_b[so + 4u64]
-            w += if need_c { 5u64 } else { 0u64 }
-            curr = if need_c { cid } else { curr }
-            w = put_glyph(mut dst, w, g_utf8, g_len, b)
-            j += 1u64
-        }
-        if curr != 65535u64 {
-            w = put_reset5(mut dst, w)
-        }
-        w = put_sep(mut dst, w, os0, os1, os2, os_len)
-    }
-    dst[w] = '\n'
-    w + 1u64
-}
-
-priv fn all_seqs_len5(seq_len: [u8]) -> bool {
-    for i in 0..seq_len.len {
-        if seq_len[i] != 5u8 {
-            return false
-        }
-    }
-    true
-}
-
-/// Ultra-fast single 16-byte row formatter writing directly into `dst[w..]` WITH color.
-@inline(always)
-@overflow(wrap)
-priv fn fmt_row16_color(
-    mut dst: [u8],
-    w0: u64,
-    data: [u8],
-    off: u64,
-    disp_off: u64,
-    show_pos: bool,
-    show_char: bool,
-    border_none: bool,
-    dig: [u8],
-    g_utf8: [u8],
-    g_len: [u8],
-    g_sp: [u8],
-    cids: [u16],
-    seq_b: [u8],
-    seq_off: [u32],
-    seq_len: [u8],
-    off_cid: u16,
-    os0: u8, os1: u8, os2: u8, os_len: u64,
-    is0: u8, is1: u8, is2: u8, is_len: u64,
-) -> u64 {
-    let curr: u16 = NO_COLOR_ID
-    let w: u64 = put_sep(mut dst, w0, os0, os1, os2, os_len)
-    if show_pos {
-        let so: u64 = seq_off[off_cid.to_u64()].to_u64()
-        let sl: u64 = seq_len[off_cid.to_u64()].to_u64()
-        w = put_seq(mut dst, w, seq_b, so, sl)
-        curr = off_cid
-        w = put_offset_fast(mut dst, w, disp_off)
-        if !border_none {
-            w = put_reset5(mut dst, w)
-            curr = NO_COLOR_ID
-        }
-        w = put_sep(mut dst, w, os0, os1, os2, os_len)
-    }
-
-    // Panel 0 hex (bytes 0..8)
-    let i: u64 = 0u64
-    while i < 8u64 {
-        let b: u64 = data[off + i].to_u64()
-        dst[w] = ' '
-        w += 1u64
-        let cid: u16 = cids[b]
-        if curr != cid {
-            let so: u64 = seq_off[cid.to_u64()].to_u64()
-            let sl: u64 = seq_len[cid.to_u64()].to_u64()
-            w = put_seq(mut dst, w, seq_b, so, sl)
-            curr = cid
-        }
-        dst[w] = dig[b << 1u64]
-        dst[w + 1u64] = dig[(b << 1u64) + 1u64]
-        w += 2u64
-        i += 1u64
-    }
-    if !border_none && curr != NO_COLOR_ID {
-        w = put_reset5(mut dst, w)
-        curr = NO_COLOR_ID
-    }
-    dst[w] = ' '
-    w += 1u64
-    w = put_sep(mut dst, w, is0, is1, is2, is_len)
-
-    // Panel 1 hex (bytes 8..16)
-    while i < 16u64 {
-        let b: u64 = data[off + i].to_u64()
-        dst[w] = ' '
-        w += 1u64
-        let cid: u16 = cids[b]
-        if curr != cid {
-            let so: u64 = seq_off[cid.to_u64()].to_u64()
-            let sl: u64 = seq_len[cid.to_u64()].to_u64()
-            w = put_seq(mut dst, w, seq_b, so, sl)
-            curr = cid
-        }
-        dst[w] = dig[b << 1u64]
-        dst[w + 1u64] = dig[(b << 1u64) + 1u64]
-        w += 2u64
-        i += 1u64
-    }
-    if (!show_char || !border_none) && curr != NO_COLOR_ID {
-        w = put_reset5(mut dst, w)
-        curr = NO_COLOR_ID
-    }
-    dst[w] = ' '
-    w += 1u64
-    w = put_sep(mut dst, w, os0, os1, os2, os_len)
-
-    if show_char {
-        let j: u64 = 0u64
-        while j < 8u64 {
-            let b: u64 = data[off + j].to_u64()
-            if g_sp[b] == 0u8 {
-                let cid: u16 = cids[b]
-                if curr != cid {
-                    let so: u64 = seq_off[cid.to_u64()].to_u64()
-                    let sl: u64 = seq_len[cid.to_u64()].to_u64()
-                    w = put_seq(mut dst, w, seq_b, so, sl)
-                    curr = cid
-                }
-            }
-            w = put_glyph(mut dst, w, g_utf8, g_len, b)
-            j += 1u64
-        }
-        if !border_none && curr != NO_COLOR_ID {
-            w = put_reset5(mut dst, w)
-            curr = NO_COLOR_ID
-        }
-        w = put_sep(mut dst, w, is0, is1, is2, is_len)
-
-        while j < 16u64 {
-            let b: u64 = data[off + j].to_u64()
-            if g_sp[b] == 0u8 {
-                let cid: u16 = cids[b]
-                if curr != cid {
-                    let so: u64 = seq_off[cid.to_u64()].to_u64()
-                    let sl: u64 = seq_len[cid.to_u64()].to_u64()
-                    w = put_seq(mut dst, w, seq_b, so, sl)
-                    curr = cid
-                }
-            }
-            w = put_glyph(mut dst, w, g_utf8, g_len, b)
-            j += 1u64
-        }
-        if curr != NO_COLOR_ID {
-            w = put_reset5(mut dst, w)
-        }
-        w = put_sep(mut dst, w, os0, os1, os2, os_len)
-    }
-    dst[w] = '\n'
-    w + 1u64
+    crow[r] = 0x1bu8; crow[r + 1u64] = '['; crow[r + 2u64] = '3'; crow[r + 3u64] = '9'; crow[r + 4u64] = 'm'
+    crow[r + 5u64] = 0xe2u8; crow[r + 6u64] = 0x94u8; crow[r + 7u64] = 0x82u8; crow[r + 8u64] = '\n'
+    copy_row_avx2(mut dst, w0, crow, r + 9u64)
 }
 
 @inline(always)
@@ -892,7 +524,7 @@ priv fn sw_push_offset(mut w: std.bytes.SpareWriter, val: u64) {
     w.push(HEX_DIGITS[(lo & 0x0fu32).to_u64()])
 }
 
-/// Emits a general row (full, partial, or squeeze `*` row) for any combination of options.
+/// General row formatter for all flag combinations, partial tail rows, and squeeze `*` rows.
 priv fn emit_row_general(
     mut out: std.bytes.Bytes,
     data: [u8],
@@ -906,14 +538,12 @@ priv fn emit_row_general(
     inner_sep: [u8],
 ) {
     let total_bytes: u64 = 8u64 * cfg.panels
-    let border_none: bool = cfg.border_style == BorderStyle.None
     let show_color: bool = cfg.show_color
     let dwidth: u64 = tables.digit_width
     let gsize: u64 = cfg.group_size
     let dig: [u8] = tables.digits.view_of()
     let g_utf8: [u8] = tables.glyph_utf8.view_of()
     let g_len: [u8] = tables.glyph_len.view_of()
-    let g_sp: [u8] = tables.glyph_is_space.view_of()
     let cids: [u16] = tables.color_id.view_of()
 
     let max_line: u64 = 128u64 + total_bytes * (dwidth + 48u64)
@@ -921,16 +551,24 @@ priv fn emit_row_general(
         let curr: u16 = NO_COLOR_ID
 
         w.push_bytes(outer_sep)
+        if show_color {
+            let off_cid: u16 = tables.offset_color_id
+            let off_o: u64 = tables.seq_off[off_cid.to_u64()].to_u64()
+            let off_l: u64 = tables.seq_len[off_cid.to_u64()].to_u64()
+            let sb: [u8] = tables.seq_bytes.view_of()
+            w.push_bytes(sb[off_o..off_o + off_l])
+        }
         if cfg.show_position_panel {
-            if show_color {
-                curr = sw_set_color(mut w, tables, tables.offset_color_id, curr)
-            }
             match squeezer {
-                .Print => w.push_bytes(b"*       "),
-                _ => sw_push_offset(mut w, disp_off),
-            }
-            if !border_none {
-                curr = sw_reset_color(mut w, curr)
+                .Print => {
+                    w.push('*')
+                    if show_color { w.push_bytes(b"\x1b[39m") }
+                    w.push_bytes(b"       ")
+                },
+                _ => {
+                    sw_push_offset(mut w, disp_off)
+                    if show_color { w.push_bytes(b"\x1b[39m") }
+                },
             }
             w.push_bytes(outer_sep)
         }
@@ -952,8 +590,9 @@ priv fn emit_row_general(
                     for _d in 0..dwidth { w.push(' ') }
                     if i % 8u64 == 7u64 {
                         let last: bool = i == total_bytes - 1u64
-                        if (last && !cfg.show_char_panel) || !border_none {
-                            curr = sw_reset_color(mut w, curr)
+                        if show_color {
+                            w.push_bytes(b"\x1b[39m")
+                            curr = NO_COLOR_ID
                         }
                         w.push(' ')
                         w.push_bytes(if last { outer_sep } else { inner_sep })
@@ -998,8 +637,9 @@ priv fn emit_row_general(
                     }
                     if i % 8u64 == 7u64 {
                         let last: bool = i == total_bytes - 1u64
-                        if (last && !cfg.show_char_panel) || !border_none {
-                            curr = sw_reset_color(mut w, curr)
+                        if show_color {
+                            w.push_bytes(b"\x1b[39m")
+                            curr = NO_COLOR_ID
                         }
                         w.push(' ')
                         w.push_bytes(if last { outer_sep } else { inner_sep })
@@ -1015,7 +655,7 @@ priv fn emit_row_general(
                     w.push(' ')
                 } else {
                     let b: u64 = data[off + i].to_u64()
-                    if show_color && g_sp[b] == 0u8 {
+                    if show_color {
                         curr = sw_set_color(mut w, tables, cids[b], curr)
                     }
                     let go: u64 = b * 4u64
@@ -1024,8 +664,9 @@ priv fn emit_row_general(
                 }
                 if i % 8u64 == 7u64 {
                     let last: bool = i == total_bytes - 1u64
-                    if last || !border_none {
-                        curr = sw_reset_color(mut w, curr)
+                    if show_color {
+                        w.push_bytes(b"\x1b[39m")
+                        curr = NO_COLOR_ID
                     }
                     w.push_bytes(if last { outer_sep } else { inner_sep })
                 }
@@ -1131,272 +772,229 @@ priv fn emit_include_chunk(
     true
 }
 
-/// Batched ultra-fast 16-byte row processor: writes directly into a pre-allocated flat `[u8]` buffer
-/// ONCE (zero repeated `resize`/memset!), with SIMD 32-byte squeeze skipping!
-priv fn process_fast16_chunk(
-    mut p: StreamPrinter,
-    chunk: [u8],
-    start_pos: u64,
-    mut out: std.bytes.Bytes,
-    flush_stdout: bool,
-) -> (u64, bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let n: u64 = chunk.len
-    let pos: u64 = start_pos
-    let show_color: bool = p.cfg.show_color
-    let show_pos: bool = p.cfg.show_position_panel
-    let show_char: bool = p.cfg.show_char_panel
-    let border_none: bool = p.cfg.border_style == BorderStyle.None
-    let use_squeeze: bool = p.cfg.use_squeeze
-    let disp_base: u64 = p.cfg.display_offset
-
-    let os_b: [u8] = p.outer_sep
-    let is_b: [u8] = p.inner_sep
-    let os_len: u64 = os_b.len
-    let is_len: u64 = is_b.len
-    let os0: u8 = os_b[0u64]
-    let os1: u8 = if os_len > 1u64 { os_b[1u64] } else { 0u8 }
-    let os2: u8 = if os_len > 2u64 { os_b[2u64] } else { 0u8 }
-    let is0: u8 = is_b[0u64]
-    let is1: u8 = if is_len > 1u64 { is_b[1u64] } else { 0u8 }
-    let is2: u8 = if is_len > 2u64 { is_b[2u64] } else { 0u8 }
-
-    let dig: [u8] = p.tables.digits.view_of()
-    let g_utf8: [u8] = p.tables.glyph_utf8.view_of()
-    let g_len: [u8] = p.tables.glyph_len.view_of()
-    let g_sp: [u8] = p.tables.glyph_is_space.view_of()
-    let cids: [u16] = p.tables.color_id.view_of()
-    let seq_b: [u8] = p.tables.seq_bytes.view_of()
-    let seq_off: [u32] = p.tables.seq_off.view_of()
-    let seq_len: [u8] = p.tables.seq_len.view_of()
-    let off_cid: u16 = p.tables.offset_color_id
-
-    if p.is_empty && pos + 16u64 <= n {
-        write_border_line(mut out, p.cfg, true)
-        p.is_empty = false
-    }
-
-    let row_margin: u64 = if show_color { 1024u64 } else { 256u64 }
-
-    // If flushing to stdout, flush any existing header/bytes first, then reuse ONE fixed 256 KiB buffer
-    // without ever calling `resize(..., 0)` again!
-    if flush_stdout {
-        if out.len() > 0u64 {
-            if !maybe_flush(mut out, true)? { return (pos, false) }
-        }
-        let scratch: std.bytes.Bytes = std.bytes.Bytes.zeroed(OUT_BUF_CAP)
-        let limit_w: u64 = OUT_BUF_CAP - row_margin
-        let w: u64 = 0u64
-
-        while pos + 16u64 <= n {
-            if p.squeezer == Squeezer.Delete {
-                let vsq: simd<u8, 32> = std.simd.u8x32.splat(p.squeeze_byte)
-                while pos + 32u64 <= n {
-                    let v: simd<u8, 32> = std.simd.u8x32.load_slice(chunk, pos)
-                    if std.simd.boolx32.bitmask(v == vsq) == 0xffffffffu32 {
-                        pos += 32u64
-                        p.idx += 32u64
-                    } else {
-                        break
-                    }
-                }
-                if pos + 16u64 <= n && row16_all_eq(chunk, pos, p.squeeze_byte) {
-                    pos += 16u64
-                    p.idx += 16u64
-                    continue
-                }
-                if pos + 16u64 > n { break }
-                p.squeezer = Squeezer.Ignore
-            }
-
-            if p.squeezer == Squeezer.Print {
-                if row16_all_eq(chunk, pos, p.squeeze_byte) {
-                    if w > 0u64 {
-                        if !std.sys.Stdio.write_out_or_broken_pipe(scratch.view_range(0u64, w))? { return (pos, false) }
-                        w = 0u64
-                    }
-                    emit_row_general(mut out, chunk, pos, 16u64, p.idx + disp_base, Squeezer.Print, p.cfg, p.tables, p.outer_sep, p.inner_sep)
-                    if !maybe_flush(mut out, true)? { return (pos, false) }
-                    p.idx += 16u64
-                    pos += 16u64
-                    p.squeezer = Squeezer.Delete
-                    continue
-                } else {
-                    p.squeezer = Squeezer.Ignore
-                }
-            }
-
-            let dst: [u8] = scratch.slice_mut(0u64, OUT_BUF_CAP)
-            if !show_color {
-                while pos + 16u64 <= n && w < limit_w {
-                    w = fmt_row16_nocolor(
-                        mut dst, w, chunk, pos, p.idx + disp_base,
-                        show_pos, show_char, dig, g_utf8, g_len,
-                        os0, os1, os2, os_len, is0, is1, is2, is_len,
-                    )
-                    p.idx += 16u64
-                    let first_b: u8 = chunk[pos]
-                    if use_squeeze && row16_all_eq(chunk, pos, first_b) {
-                        p.squeezer = Squeezer.Print
-                        p.squeeze_byte = first_b
-                        pos += 16u64
-                        break
-                    }
-                    pos += 16u64
-                }
-            } else {
-                while pos + 16u64 <= n && w < limit_w {
-                    w = fmt_row16_color(
-                        mut dst, w, chunk, pos, p.idx + disp_base,
-                        show_pos, show_char, border_none,
-                        dig, g_utf8, g_len, g_sp, cids, seq_b, seq_off, seq_len, off_cid,
-                        os0, os1, os2, os_len, is0, is1, is2, is_len,
-                    )
-                    p.idx += 16u64
-                    let first_b: u8 = chunk[pos]
-                    if use_squeeze && row16_all_eq(chunk, pos, first_b) {
-                        p.squeezer = Squeezer.Print
-                        p.squeeze_byte = first_b
-                        pos += 16u64
-                        break
-                    }
-                    pos += 16u64
-                }
-            }
-            if w >= OUT_FLUSH_THRESHOLD {
-                if !std.sys.Stdio.write_out_or_broken_pipe(scratch.view_range(0u64, w))? { return (pos, false) }
-                w = 0u64
-            }
-        }
-        if w > 0u64 {
-            if !std.sys.Stdio.write_out_or_broken_pipe(scratch.view_range(0u64, w))? { return (pos, false) }
-        }
-        return (pos, true)
-    }
-
-    // In-memory path (tests or parallel chunk workers)
-    while pos + 16u64 <= n {
-        if p.squeezer == Squeezer.Delete {
-            let vsq: simd<u8, 32> = std.simd.u8x32.splat(p.squeeze_byte)
-            while pos + 32u64 <= n {
-                let v: simd<u8, 32> = std.simd.u8x32.load_slice(chunk, pos)
-                if std.simd.boolx32.bitmask(v == vsq) == 0xffffffffu32 {
-                    pos += 32u64
-                    p.idx += 32u64
-                } else {
-                    break
-                }
-            }
-            if pos + 16u64 <= n && row16_all_eq(chunk, pos, p.squeeze_byte) {
-                pos += 16u64
-                p.idx += 16u64
-                continue
-            }
-            if pos + 16u64 > n { break }
-            p.squeezer = Squeezer.Ignore
-        }
-
-        if p.squeezer == Squeezer.Print {
-            if row16_all_eq(chunk, pos, p.squeeze_byte) {
-                emit_row_general(mut out, chunk, pos, 16u64, p.idx + disp_base, Squeezer.Print, p.cfg, p.tables, p.outer_sep, p.inner_sep)
-                p.idx += 16u64
-                pos += 16u64
-                p.squeezer = Squeezer.Delete
-                continue
-            } else {
-                p.squeezer = Squeezer.Ignore
-            }
-        }
-
-        let cur_len: u64 = out.len()
-        let rows_rem: u64 = (n - pos) >> 4u64
-        let est_bytes: u64 = rows_rem * (if show_color { 220u64 } else { 112u64 }) + row_margin
-        let chunk_add: u64 = if est_bytes < 65536u64 { 65536u64 } else if est_bytes > 2097152u64 { 2097152u64 } else { est_bytes }
-        let target_cap: u64 = cur_len + chunk_add
-        let limit_w: u64 = target_cap - row_margin
-        out.resize(target_cap, 0u8)
-        let w: u64 = cur_len
-        let dst: [u8] = out.slice_mut(0u64, target_cap)
-
-        if !show_color {
-            while pos + 16u64 <= n && w < limit_w {
-                w = fmt_row16_nocolor(
-                    mut dst, w, chunk, pos, p.idx + disp_base,
-                    show_pos, show_char, dig, g_utf8, g_len,
-                    os0, os1, os2, os_len, is0, is1, is2, is_len,
-                )
-                p.idx += 16u64
-                let first_b: u8 = chunk[pos]
-                if use_squeeze && row16_all_eq(chunk, pos, first_b) {
-                    p.squeezer = Squeezer.Print
-                    p.squeeze_byte = first_b
-                    pos += 16u64
-                    break
-                }
-                pos += 16u64
-            }
-        } else {
-            while pos + 16u64 <= n && w < limit_w {
-                w = fmt_row16_color(
-                    mut dst, w, chunk, pos, p.idx + disp_base,
-                    show_pos, show_char, border_none,
-                    dig, g_utf8, g_len, g_sp, cids, seq_b, seq_off, seq_len, off_cid,
-                    os0, os1, os2, os_len, is0, is1, is2, is_len,
-                )
-                p.idx += 16u64
-                let first_b: u8 = chunk[pos]
-                if use_squeeze && row16_all_eq(chunk, pos, first_b) {
-                    p.squeezer = Squeezer.Print
-                    p.squeeze_byte = first_b
-                    pos += 16u64
-                    break
-                }
-                pos += 16u64
-            }
-        }
-        out.truncate(w)
-    }
-    (pos, true)
-}
-
-priv struct WorkerSlot {
-    pub buf: std.bytes.Bytes,
-    pub start: u64,
-    pub end: u64,
-    pub init_sq: Squeezer,
-    pub init_sq_byte: u8,
-    pub out_len: u64,
-}
-
-/// Computes the exact squeezer state entering byte offset `start` (a multiple of 16)
-/// using a constant-time 2-row (32-byte) lookback.
-priv fn lookback_squeezer(data: [u8], start: u64, use_squeeze: bool) -> (Squeezer, u8) {
+/// Computes the exact squeezer state entering `start` (a multiple of `row_bytes`)
+/// using a constant-time 2-row lookback. Works for ANY `row_bytes`.
+priv fn lookback_squeezer(data: [u8], start: u64, row_bytes: u64, use_squeeze: bool) -> (Squeezer, u8) {
     if !use_squeeze {
         return (Squeezer.Disabled, 0u8)
     }
-    if start < 16u64 {
+    if start < row_bytes {
         return (Squeezer.Ignore, 0u8)
     }
-    let prev_b: u8 = data[start - 16u64]
-    if !row16_all_eq(data, start - 16u64, prev_b) {
+    let prev_b: u8 = data[start - row_bytes]
+    if !row_all_eq(data, start - row_bytes, row_bytes, prev_b) {
         return (Squeezer.Ignore, 0u8)
     }
-    if start >= 32u64 && row16_all_eq(data, start - 32u64, prev_b) {
+    if start >= row_bytes * 2u64 && row_all_eq(data, start - row_bytes * 2u64, row_bytes, prev_b) {
         return (Squeezer.Delete, prev_b)
     }
     (Squeezer.Print, prev_b)
 }
 
-/// Parallel mmap fast-16 renderer using pre-allocated, reused worker buffers (`par_for_chunks_mut`),
-/// branchless glyph/color formatting, 64-byte dual-AVX2 squeeze skipping, and adaptive chunk sizing.
-pub fn render_mmap_parallel(
-    mut p: StreamPrinter,
+/// Unified pure chunk formatter: formats all full rows in `data[start..end_p]` into `buf`,
+/// returning `(written_bytes, final_squeezer, final_squeeze_byte)`.
+/// Handles dual-AVX2 squeeze skipping for ANY flag combination, fast canonical 16-byte rows,
+/// and general rows without falling off a cliff.
+priv fn format_chunk_into(
     data: [u8],
+    start: u64,
+    end_p: u64,
+    disp_base: u64,
+    init_sq: Squeezer,
+    init_sqb: u8,
+    cfg: Config,
+    tables: RenderTables,
+    outer_sep: [u8],
+    inner_sep: [u8],
+    use_fast16: bool,
+    mut buf: std.bytes.Bytes,
+) -> (u64, Squeezer, u8) {
+    let row_bytes: u64 = 8u64 * cfg.panels
+    let use_squeeze: bool = cfg.use_squeeze
+    let show_color: bool = cfg.show_color
+    let g_utf8: [u8] = tables.glyph_utf8.view_of()
+    let g_len: [u8] = tables.glyph_len.view_of()
+    let g_sp: [u8] = tables.glyph_is_space.view_of()
+    let cids: [u16] = tables.color_id.view_of()
+    let seq_b: [u8] = tables.seq_bytes.view_of()
+    let seq_len: [u8] = tables.seq_len.view_of()
+    let ascii_direct: bool = cfg.character_table != CharacterTable.CP1047
+
+    let is_canon_layout: bool = use_fast16 && cfg.show_position_panel && cfg.show_char_panel
+        && cfg.border_style == BorderStyle.Unicode && (disp_base + (end_p - start) <= 0xffffffffu64)
+    let canon_nc: bool = is_canon_layout && !show_color
+    let canon_c5: bool = is_canon_layout && show_color && all_seqs_len5(seq_len)
+
+    let pos: u64 = start
+    let sq: Squeezer = init_sq
+    let sqb: u8 = init_sqb
+
+    if canon_nc || canon_c5 {
+        let row_margin: u64 = if canon_c5 { 512u64 } else { 256u64 }
+        let grow_step: u64 = if canon_c5 { 524288u64 } else { 262144u64 }
+        let w: u64 = 0u64
+        let cap: u64 = buf.len()
+        let limit_w: u64 = if cap > row_margin { cap - row_margin } else { 0u64 }
+
+        let row_tmpl: [u8; 160] = [
+            0xe2u8, 0x94u8, 0x82u8,
+            0x30u8, 0x30u8, 0x30u8, 0x30u8, 0x30u8, 0x30u8, 0x30u8, 0x30u8,
+            0xe2u8, 0x94u8, 0x82u8,
+            0x20u8, 0x30u8, 0x30u8, 0x20u8, 0x30u8, 0x30u8, 0x20u8, 0x30u8, 0x30u8, 0x20u8, 0x30u8, 0x30u8,
+            0x20u8, 0x30u8, 0x30u8, 0x20u8, 0x30u8, 0x30u8, 0x20u8, 0x30u8, 0x30u8, 0x20u8, 0x30u8, 0x30u8,
+            0x20u8, 0xe2u8, 0x94u8, 0x8au8,
+            0x20u8, 0x30u8, 0x30u8, 0x20u8, 0x30u8, 0x30u8, 0x20u8, 0x30u8, 0x30u8, 0x20u8, 0x30u8, 0x30u8,
+            0x20u8, 0x30u8, 0x30u8, 0x20u8, 0x30u8, 0x30u8, 0x20u8, 0x30u8, 0x30u8, 0x20u8, 0x30u8, 0x30u8,
+            0x20u8, 0xe2u8, 0x94u8, 0x82u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        ]
+        let crow: [u8; 352] = [0u8; 352]
+        if canon_c5 {
+            crow[0u64] = 0xe2u8; crow[1u64] = 0x94u8; crow[2u64] = 0x82u8
+            let oso: u64 = tables.offset_color_id.to_u64() * 5u64
+            crow[3u64] = seq_b[oso]; crow[4u64] = seq_b[oso + 1u64]; crow[5u64] = seq_b[oso + 2u64]
+            crow[6u64] = seq_b[oso + 3u64]; crow[7u64] = seq_b[oso + 4u64]
+            crow[16u64] = 0x1bu8; crow[17u64] = '['; crow[18u64] = '3'; crow[19u64] = '9'; crow[20u64] = 'm'
+            crow[21u64] = 0xe2u8; crow[22u64] = 0x94u8; crow[23u64] = 0x82u8
+        }
+
+        while pos + 16u64 <= end_p {
+            if sq == Squeezer.Delete {
+                pos = skip_uniform_rows(data, pos, end_p, 16u64, sqb)
+                if pos + 16u64 > end_p { break }
+                sq = Squeezer.Ignore
+            }
+            if sq == Squeezer.Print {
+                if row16_all_eq(data, pos, sqb) {
+                    buf.truncate(w)
+                    emit_row_general(mut buf, data, pos, 16u64, disp_base + (pos - start), Squeezer.Print, cfg, tables, outer_sep, inner_sep)
+                    w = buf.len()
+                    if buf.len() < cap {
+                        buf.resize(cap, 0u8)
+                    } else {
+                        cap = buf.len() + grow_step
+                        buf.resize(cap, 0u8)
+                        limit_w = cap - row_margin
+                    }
+                    pos += 16u64
+                    sq = Squeezer.Delete
+                    continue
+                } else {
+                    sq = Squeezer.Ignore
+                }
+            }
+            if w >= limit_w {
+                cap = cap + grow_step
+                buf.resize(cap, 0u8)
+                limit_w = cap - row_margin
+            }
+            let dst: [u8] = buf.slice_mut(0u64, cap)
+            if canon_nc {
+                while pos + 16u64 <= end_p && w < limit_w {
+                    w = fmt_row16_nocolor_canon(
+                        mut dst, w, mut row_tmpl, data, pos, disp_base + (pos - start),
+                        g_utf8, g_len, ascii_direct,
+                    )
+                    let first_b: u8 = data[pos]
+                    if use_squeeze && row16_all_eq(data, pos, first_b) {
+                        sq = Squeezer.Print
+                        sqb = first_b
+                        pos += 16u64
+                        break
+                    }
+                    pos += 16u64
+                }
+            } else {
+                while pos + 16u64 <= end_p && w < limit_w {
+                    w = fmt_row16_color5_canon(
+                        mut dst, w, mut crow, data, pos, disp_base + (pos - start),
+                        g_utf8, g_len, g_sp, cids, seq_b, ascii_direct,
+                    )
+                    let first_b: u8 = data[pos]
+                    if use_squeeze && row16_all_eq(data, pos, first_b) {
+                        sq = Squeezer.Print
+                        sqb = first_b
+                        pos += 16u64
+                        break
+                    }
+                    pos += 16u64
+                }
+            }
+        }
+        return (w, sq, sqb)
+    }
+
+    // General path (handles ALL flags, bases, group sizes, panels, borders, color schemes)
+    buf.clear()
+    while pos + row_bytes <= end_p {
+        if sq == Squeezer.Delete {
+            pos = skip_uniform_rows(data, pos, end_p, row_bytes, sqb)
+            if pos + row_bytes > end_p { break }
+            sq = Squeezer.Ignore
+        }
+        if sq == Squeezer.Print {
+            if row_all_eq(data, pos, row_bytes, sqb) {
+                emit_row_general(mut buf, data, pos, row_bytes, disp_base + (pos - start), Squeezer.Print, cfg, tables, outer_sep, inner_sep)
+                pos += row_bytes
+                sq = Squeezer.Delete
+                continue
+            } else {
+                sq = Squeezer.Ignore
+            }
+        }
+        emit_row_general(mut buf, data, pos, row_bytes, disp_base + (pos - start), Squeezer.Ignore, cfg, tables, outer_sep, inner_sep)
+        let first_b: u8 = data[pos]
+        if use_squeeze && row_all_eq(data, pos, row_bytes, first_b) {
+            sq = Squeezer.Print
+            sqb = first_b
+        }
+        pos += row_bytes
+    }
+    (buf.len(), sq, sqb)
+}
+
+priv struct WorkerSlot {
+    buf: std.bytes.Bytes,
+    in_start: u64,
+    in_end: u64,
+    disp_off: u64,
+    init_sq: Squeezer,
+    init_sq_byte: u8,
+    out_len: u64,
+}
+
+priv fn pread_exact(fd: std.os.Fd, mut dst: [u8], offset: u64) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    let total: u64 = 0u64
+    let n: u64 = dst.len
+    while total < n {
+        let got: u64 = fd.pread(mut dst[total..n], offset + total)?
+        if got == 0u64 { break }
+        total += got
+    }
+    total
+}
+
+/// Bounded-RSS parallel `pread` file renderer.
+/// Works for ALL flag combinations; stays single-threaded on small inputs (< 1 MiB) and TTYs.
+pub fn render_regular_file(
+    fd: std.os.Fd,
+    start_off: u64,
+    eff_len: u64,
+    mut p: StreamPrinter,
     mut out: std.bytes.Bytes,
-) -> bool needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
-    let n: u64 = data.len
-    let full_end: u64 = (n >> 4u64) << 4u64
-    if full_end == 0u64 {
-        return feed_chunk(mut p, data, mut out, true)?
+    stdout_is_tty: bool,
+) -> bool needs { std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno } {
+    let row_bytes: u64 = 8u64 * p.cfg.panels
+    let full_len: u64 = (eff_len / row_bytes) * row_bytes
+    let tail_len: u64 = eff_len - full_len
+
+    if eff_len == 0u64 {
+        return finish_printer(mut p, mut out, true)?
     }
 
     if p.is_empty {
@@ -1405,318 +1003,153 @@ pub fn render_mmap_parallel(
         if !maybe_flush(mut out, true)? { return false }
     }
 
-    let show_color: bool = p.cfg.show_color
-    let show_pos: bool = p.cfg.show_position_panel
-    let show_char: bool = p.cfg.show_char_panel
-    let border_none: bool = p.cfg.border_style == BorderStyle.None
-    let use_squeeze: bool = p.cfg.use_squeeze
-    let disp_base: u64 = p.cfg.display_offset
-    let os_b: [u8] = p.outer_sep
-    let is_b: [u8] = p.inner_sep
-    let os_len: u64 = os_b.len
-    let is_len: u64 = is_b.len
-    let os0: u8 = os_b[0u64]
-    let os1: u8 = if os_len > 1u64 { os_b[1u64] } else { 0u8 }
-    let os2: u8 = if os_len > 2u64 { os_b[2u64] } else { 0u8 }
-    let is0: u8 = is_b[0u64]
-    let is1: u8 = if is_len > 1u64 { is_b[1u64] } else { 0u8 }
-    let is2: u8 = if is_len > 2u64 { is_b[2u64] } else { 0u8 }
+    let use_mt: bool = !stdout_is_tty && full_len >= 1048576u64 && row_bytes <= 256u64
+    let max_line: u64 = max_line_bytes(p.cfg)
 
-    let dig: [u8] = p.tables.digits.view_of()
-    let g_utf8: [u8] = p.tables.glyph_utf8.view_of()
-    let g_len: [u8] = p.tables.glyph_len.view_of()
-    let g_sp: [u8] = p.tables.glyph_is_space.view_of()
-    let cids: [u16] = p.tables.color_id.view_of()
-    let seq_b: [u8] = p.tables.seq_bytes.view_of()
-    let seq_off: [u32] = p.tables.seq_off.view_of()
-    let seq_len: [u8] = p.tables.seq_len.view_of()
-    let off_cid: u16 = p.tables.offset_color_id
-    let fast_c5: bool = show_color && all_seqs_len5(seq_len)
-    let canon_nc: bool = !show_color && show_pos && show_char && p.cfg.border_style == BorderStyle.Unicode
-    let canon_c5: bool = fast_c5 && show_pos && show_char && p.cfg.border_style == BorderStyle.Unicode
-    let ascii_direct: bool = p.cfg.character_table != CharacterTable.CP1047
+    if use_mt {
+        let max_lines_slot: u64 = TARGET_SLOT_OUT_BYTES / max_line
+        let clamped_max_lines: u64 = if max_lines_slot < 16u64 { 16u64 } else { max_lines_slot }
+        let base_in: u64 = if full_len >= 134217728u64 { 262144u64 } else { 65536u64 }
+        let raw_lines: u64 = base_in / row_bytes
+        let lines_per_chunk: u64 = if raw_lines < 16u64 { 16u64 } else if raw_lines > clamped_max_lines { clamped_max_lines } else { raw_lines }
+        let chunk_bytes: u64 = lines_per_chunk * row_bytes
+        let est_slot_out: u64 = lines_per_chunk * max_line + 512u64
+        let raw_slots: u64 = MAX_BATCH_OUT_BYTES / est_slot_out
+        let batch_slots: u64 = if raw_slots < 1u64 { 1u64 } else if raw_slots > 12u64 { 12u64 } else { raw_slots }
+        let prefix_max: u64 = row_bytes * 2u64
 
-    // Pre-allocate 12 reusable worker buffers ONCE (zero malloc/mmap/memset in the batch loop!)
-    let batch_chunks: u64 = 12u64
-    let base_chunk: u64 = 65536u64
-    let row_margin: u64 = if show_color { 1024u64 } else { 256u64 }
-    let init_slot_cap: u64 = if show_color { 1572864u64 } else { 524288u64 }
-    let slots: Vec<WorkerSlot> = Vec.with_capacity<WorkerSlot>(batch_chunks)
-    for _i in 0..batch_chunks {
-        slots.push(WorkerSlot {
-            buf: std.bytes.Bytes.new(),
-            start: 0u64,
-            end: 0u64,
-            init_sq: Squeezer.Ignore,
-            init_sq_byte: 0u8,
-            out_len: 0u64,
-        })
-    }
-
-    let chunk_bytes: u64 = base_chunk
-    let cursor: u64 = 0u64
-
-    while cursor < full_end {
-        let active: u64 = 0u64
-        while active < batch_chunks && cursor < full_end {
-            let end_c: u64 = cursor + chunk_bytes
-            if end_c > full_end { end_c = full_end }
-            let (sq, sqb) = lookback_squeezer(data, cursor, use_squeeze)
-            slots[active].start = cursor
-            slots[active].end = end_c
-            slots[active].init_sq = sq
-            slots[active].init_sq_byte = sqb
-            slots[active].out_len = 0u64
-            cursor = end_c
-            active += 1u64
+        let batch_in: std.bytes.Bytes = std.bytes.Bytes.zeroed(prefix_max + batch_slots * chunk_bytes)
+        let slots: Vec<WorkerSlot> = Vec.with_capacity<WorkerSlot>(batch_slots)
+        for _i in 0..batch_slots {
+            slots.push(WorkerSlot {
+                buf: std.bytes.Bytes.new(),
+                in_start: 0u64,
+                in_end: 0u64,
+                disp_off: 0u64,
+                init_sq: Squeezer.Ignore,
+                init_sq_byte: 0u8,
+                out_len: 0u64,
+            })
         }
 
-        let work_slice: [WorkerSlot] = slots.items.slice_mut(0u64, active)
-        std.tasks.par_for_chunks_mut(mut work_slice, 1u64) { _idx, mut ss =>
-            let pos: u64 = ss[0u64].start
-            let end_p: u64 = ss[0u64].end
-            let sq: Squeezer = ss[0u64].init_sq
-            let sqb: u8 = ss[0u64].init_sq_byte
-            let w: u64 = 0u64
-            let cap: u64 = ss[0u64].buf.len()
-            let limit_w: u64 = if cap > row_margin { cap - row_margin } else { 0u64 }
+        let disp_base: u64 = p.cfg.display_offset
+        let use_squeeze: bool = p.cfg.use_squeeze
+        let cursor: u64 = 0u64
 
-            while pos + 16u64 <= end_p {
-                // Dual-AVX2 64-byte squeeze skipper!
-                if sq == Squeezer.Delete {
-                    let vsq: simd<u8, 32> = std.simd.u8x32.splat(sqb)
-                    while pos + 64u64 <= end_p {
-                        let v0: simd<u8, 32> = std.simd.u8x32.load_slice(data, pos)
-                        let v1: simd<u8, 32> = std.simd.u8x32.load_slice(data, pos + 32u64)
-                        let m0: u32 = std.simd.boolx32.bitmask(v0 == vsq)
-                        let m1: u32 = std.simd.boolx32.bitmask(v1 == vsq)
-                        if (m0 & m1) == 0xffffffffu32 {
-                            pos += 64u64
-                        } else {
-                            break
-                        }
-                    }
-                    while pos + 16u64 <= end_p && row16_all_eq(data, pos, sqb) {
-                        pos += 16u64
-                    }
-                    if pos + 16u64 > end_p { break }
-                    sq = Squeezer.Ignore
-                }
+        while cursor < full_len {
+            let batch_bytes: u64 = batch_slots * chunk_bytes
+            let rem_full: u64 = full_len - cursor
+            let take: u64 = if rem_full < batch_bytes { rem_full } else { batch_bytes }
+            let pre: u64 = if cursor < prefix_max { cursor } else { prefix_max }
+            let read_len: u64 = pre + take
+            let in_mut: [u8] = batch_in.slice_mut(0u64, read_len)
+            let got: u64 = pread_exact(fd, mut in_mut, start_off + cursor - pre)?
+            if got < read_len {
+                break
+            }
+            let in_view: [u8] = batch_in.view_range(0u64, read_len)
 
-                if sq == Squeezer.Print {
-                    if row16_all_eq(data, pos, sqb) {
-                        ss[0u64].buf.truncate(w)
-                        emit_row_general(mut ss[0u64].buf, data, pos, 16u64, pos + disp_base, Squeezer.Print, p.cfg, p.tables, p.outer_sep, p.inner_sep)
-                        w = ss[0u64].buf.len()
-                        if ss[0u64].buf.len() < cap {
-                            ss[0u64].buf.resize(cap, 0u8)
-                        } else {
-                            cap = ss[0u64].buf.len() + init_slot_cap
-                            ss[0u64].buf.resize(cap, 0u8)
-                            limit_w = cap - row_margin
-                        }
-                        pos += 16u64
-                        sq = Squeezer.Delete
-                        continue
-                    } else {
-                        sq = Squeezer.Ignore
-                    }
-                }
+            let active: u64 = 0u64
+            let off_in_batch: u64 = 0u64
+            while off_in_batch < take && active < batch_slots {
+                let c_take: u64 = if take - off_in_batch < chunk_bytes { take - off_in_batch } else { chunk_bytes }
+                let s_idx: u64 = pre + off_in_batch
+                let (sq, sqb) = lookback_squeezer(in_view, s_idx, row_bytes, use_squeeze)
+                slots[active].in_start = s_idx
+                slots[active].in_end = s_idx + c_take
+                slots[active].disp_off = disp_base + cursor + off_in_batch
+                slots[active].init_sq = sq
+                slots[active].init_sq_byte = sqb
+                slots[active].out_len = 0u64
+                off_in_batch += c_take
+                active += 1u64
+            }
 
-                // Ensure capacity if adaptive chunk grew and hit dense data
-                if w >= limit_w {
-                    cap = cap + init_slot_cap
-                    ss[0u64].buf.resize(cap, 0u8)
-                    limit_w = cap - row_margin
-                }
+            let work_slice: [WorkerSlot] = slots.items.slice_mut(0u64, active)
+            std.tasks.par_for_chunks_mut(mut work_slice, 1u64) { _idx, mut ss =>
+                let (w, _sq, _sqb) = format_chunk_into(
+                    in_view,
+                    ss[0u64].in_start,
+                    ss[0u64].in_end,
+                    ss[0u64].disp_off,
+                    ss[0u64].init_sq,
+                    ss[0u64].init_sq_byte,
+                    p.cfg,
+                    p.tables,
+                    p.outer_sep,
+                    p.inner_sep,
+                    p.use_fast16,
+                    mut ss[0u64].buf,
+                )
+                ss[0u64].out_len = w
+            }
 
-                let dst: [u8] = ss[0u64].buf.slice_mut(0u64, cap)
-                if canon_nc && (end_p + disp_base <= 0xffffffffu64) {
-                    let row_tmpl: [u8; 160] = [
-                        0xe2u8, 0x94u8, 0x82u8,
-                        0x30u8, 0x30u8, 0x30u8, 0x30u8, 0x30u8, 0x30u8, 0x30u8, 0x30u8,
-                        0xe2u8, 0x94u8, 0x82u8,
-                        0x20u8, 0x30u8, 0x30u8, 0x20u8, 0x30u8, 0x30u8, 0x20u8, 0x30u8, 0x30u8, 0x20u8, 0x30u8, 0x30u8,
-                        0x20u8, 0x30u8, 0x30u8, 0x20u8, 0x30u8, 0x30u8, 0x20u8, 0x30u8, 0x30u8, 0x20u8, 0x30u8, 0x30u8,
-                        0x20u8, 0xe2u8, 0x94u8, 0x8au8,
-                        0x20u8, 0x30u8, 0x30u8, 0x20u8, 0x30u8, 0x30u8, 0x20u8, 0x30u8, 0x30u8, 0x20u8, 0x30u8, 0x30u8,
-                        0x20u8, 0x30u8, 0x30u8, 0x20u8, 0x30u8, 0x30u8, 0x20u8, 0x30u8, 0x30u8, 0x20u8, 0x30u8, 0x30u8,
-                        0x20u8, 0xe2u8, 0x94u8, 0x82u8,
-                        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-                        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-                        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-                        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-                        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-                        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-                    ]
-                    while pos + 16u64 <= end_p && w < limit_w {
-                        w = fmt_row16_nocolor_canon(
-                            mut dst, w, mut row_tmpl, data, pos, pos + disp_base,
-                            g_utf8, g_len, ascii_direct,
-                        )
-                        let first_b: u8 = data[pos]
-                        if use_squeeze && row16_all_eq(data, pos, first_b) {
-                            sq = Squeezer.Print
-                            sqb = first_b
-                            pos += 16u64
-                            break
-                        }
-                        pos += 16u64
-                    }
-                } else if !show_color {
-                    while pos + 16u64 <= end_p && w < limit_w {
-                        w = fmt_row16_nocolor(
-                            mut dst, w, data, pos, pos + disp_base,
-                            show_pos, show_char, dig, g_utf8, g_len,
-                            os0, os1, os2, os_len, is0, is1, is2, is_len,
-                        )
-                        let first_b: u8 = data[pos]
-                        if use_squeeze && row16_all_eq(data, pos, first_b) {
-                            sq = Squeezer.Print
-                            sqb = first_b
-                            pos += 16u64
-                            break
-                        }
-                        pos += 16u64
-                    }
-                } else if canon_c5 && (end_p + disp_base <= 0xffffffffu64) {
-                    let off_cid64: u64 = off_cid.to_u64()
-                    let crow: [u8; 352] = [0u8; 352]
-                    crow[0u64] = 0xe2u8; crow[1u64] = 0x94u8; crow[2u64] = 0x82u8
-                    let oso: u64 = off_cid64 * 5u64
-                    crow[3u64] = seq_b[oso]; crow[4u64] = seq_b[oso + 1u64]; crow[5u64] = seq_b[oso + 2u64]
-                    crow[6u64] = seq_b[oso + 3u64]; crow[7u64] = seq_b[oso + 4u64]
-                    crow[16u64] = 0x1bu8; crow[17u64] = '['; crow[18u64] = '3'; crow[19u64] = '9'; crow[20u64] = 'm'
-                    crow[21u64] = 0xe2u8; crow[22u64] = 0x94u8; crow[23u64] = 0x82u8
-                    while pos + 16u64 <= end_p && w < limit_w {
-                        w = fmt_row16_color5_canon(
-                            mut dst, w, mut crow, data, pos, pos + disp_base,
-                            g_utf8, g_len, g_sp, cids, seq_b, off_cid64,
-                        )
-                        let first_b: u8 = data[pos]
-                        if use_squeeze && row16_all_eq(data, pos, first_b) {
-                            sq = Squeezer.Print
-                            sqb = first_b
-                            pos += 16u64
-                            break
-                        }
-                        pos += 16u64
-                    }
-                } else if fast_c5 {
-                    let off_cid64: u64 = off_cid.to_u64()
-                    while pos + 16u64 <= end_p && w < limit_w {
-                        w = fmt_row16_color5(
-                            mut dst, w, data, pos, pos + disp_base,
-                            show_pos, show_char, border_none,
-                            dig, g_utf8, g_len, g_sp, cids, seq_b, off_cid64,
-                            os0, os1, os2, os_len, is0, is1, is2, is_len,
-                        )
-                        let first_b: u8 = data[pos]
-                        if use_squeeze && row16_all_eq(data, pos, first_b) {
-                            sq = Squeezer.Print
-                            sqb = first_b
-                            pos += 16u64
-                            break
-                        }
-                        pos += 16u64
-                    }
-                } else {
-                    while pos + 16u64 <= end_p && w < limit_w {
-                        w = fmt_row16_color(
-                            mut dst, w, data, pos, pos + disp_base,
-                            show_pos, show_char, border_none,
-                            dig, g_utf8, g_len, g_sp, cids, seq_b, seq_off, seq_len, off_cid,
-                            os0, os1, os2, os_len, is0, is1, is2, is_len,
-                        )
-                        let first_b: u8 = data[pos]
-                        if use_squeeze && row16_all_eq(data, pos, first_b) {
-                            sq = Squeezer.Print
-                            sqb = first_b
-                            pos += 16u64
-                            break
-                        }
-                        pos += 16u64
+            for k in 0..active {
+                let olen: u64 = slots[k].out_len
+                if olen > 0u64 {
+                    if !std.sys.Stdio.write_out_or_broken_pipe(slots[k].buf.view_range(0u64, olen))? {
+                        return false
                     }
                 }
             }
-            ss[0u64].out_len = w
+            cursor += take
         }
 
-        let batch_out: u64 = 0u64
-        for k in 0..active {
-            let olen: u64 = slots[k].out_len
-            batch_out += olen
-            if olen > 0u64 {
-                if !std.sys.Stdio.write_out_or_broken_pipe(slots[k].buf.view_range(0u64, olen))? {
+        p.idx = full_len
+        if use_squeeze && full_len >= row_bytes {
+            let pre: u64 = if full_len < prefix_max { full_len } else { prefix_max }
+            let ctx_mut: [u8] = batch_in.slice_mut(0u64, pre)
+            let _ = pread_exact(fd, mut ctx_mut, start_off + full_len - pre)?
+            let (end_sq, end_sqb) = lookback_squeezer(batch_in.view_range(0u64, pre), pre, row_bytes, true)
+            p.squeezer = end_sq
+            p.squeeze_byte = end_sqb
+        }
+    } else if full_len > 0u64 {
+        let target_in: u64 = if stdout_is_tty { 4096u64 } else { 65536u64 }
+        let chunk_bytes: u64 = ((target_in / row_bytes) + 1u64) * row_bytes
+        let in_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(chunk_bytes)
+        let work_out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let pos: u64 = 0u64
+        while pos < full_len {
+            let take: u64 = if full_len - pos < chunk_bytes { full_len - pos } else { chunk_bytes }
+            let dst_in: [u8] = in_buf.slice_mut(0u64, take)
+            let got: u64 = pread_exact(fd, mut dst_in, start_off + pos)?
+            if got == 0u64 { break }
+            let (w, nsq, nsqb) = format_chunk_into(
+                in_buf.view_range(0u64, got),
+                0u64,
+                got,
+                p.cfg.display_offset + pos,
+                p.squeezer,
+                p.squeeze_byte,
+                p.cfg,
+                p.tables,
+                p.outer_sep,
+                p.inner_sep,
+                p.use_fast16,
+                mut work_out,
+            )
+            p.squeezer = nsq
+            p.squeeze_byte = nsqb
+            if w > 0u64 {
+                if !std.sys.Stdio.write_out_or_broken_pipe(work_out.view_range(0u64, w))? {
                     return false
                 }
             }
+            pos += got
         }
-        // Adaptive chunk scaling: if the batch was heavily squeezed, ramp up chunk size up to 16 MiB!
-        if batch_out < 4096u64 {
-            if chunk_bytes < 16777216u64 {
-                chunk_bytes = chunk_bytes << 2u64
-            }
-        } else {
-            chunk_bytes = base_chunk
-        }
+        p.idx = pos
     }
 
-    p.idx = full_end
-    let (end_sq, end_sqb) = lookback_squeezer(data, full_end, use_squeeze)
-    p.squeezer = end_sq
-    p.squeeze_byte = end_sqb
-    if full_end < n {
-        p.leftover.push_bytes(data[full_end..n])
-    }
-    true
-}
-
-priv fn process_full_row(
-    mut p: StreamPrinter,
-    data: [u8],
-    off: u64,
-    mut out: std.bytes.Bytes,
-) {
-    let row_bytes: u64 = 8u64 * p.cfg.panels
-    if p.is_empty {
-        write_border_line(mut out, p.cfg, true)
-        p.is_empty = false
-    }
-
-    if p.squeezer == Squeezer.Print || p.squeezer == Squeezer.Delete {
-        let matches: bool = if p.use_fast16 {
-            row16_all_eq(data, off, p.squeeze_byte)
-        } else {
-            row_all_eq(data, off, row_bytes, p.squeeze_byte)
-        }
-        if matches {
-            if p.squeezer == Squeezer.Delete {
-                p.idx += row_bytes
-                return
-            }
-        } else {
-            p.squeezer = Squeezer.Ignore
+    if tail_len > 0u64 {
+        let tail_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(tail_len)
+        let dst_t: [u8] = tail_buf.slice_mut(0u64, tail_len)
+        let got: u64 = pread_exact(fd, mut dst_t, start_off + full_len)?
+        if got > 0u64 {
+            p.leftover.push_bytes(tail_buf.view_range(0u64, got))
         }
     }
-
-    emit_row_general(mut out, data, off, row_bytes, p.idx + p.cfg.display_offset, p.squeezer, p.cfg, p.tables, p.outer_sep, p.inner_sep)
-    p.idx += row_bytes
-
-    if p.squeezer == Squeezer.Print {
-        p.squeezer = Squeezer.Delete
-    } else if p.squeezer != Squeezer.Disabled {
-        let first_b: u8 = data[off]
-        let all_same: bool = if p.use_fast16 {
-            row16_all_eq(data, off, first_b)
-        } else {
-            row_all_eq(data, off, row_bytes, first_b)
-        }
-        if all_same {
-            p.squeezer = Squeezer.Print
-            p.squeeze_byte = first_b
-        }
-    }
+    finish_printer(mut p, mut out, true)?
 }
 
 pub fn feed_chunk(
@@ -1739,25 +1172,54 @@ pub fn feed_chunk(
             return true
         }
         p.leftover.push_bytes(chunk[0..need])
+        if p.is_empty {
+            write_border_line(mut out, p.cfg, true)
+            p.is_empty = false
+        }
         let lv: [u8] = p.leftover.view_of()
-        process_full_row(mut p, lv, 0u64, mut out)
+        let row_out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let (w, nsq, nsqb) = format_chunk_into(
+            lv, 0u64, row_bytes, p.idx + p.cfg.display_offset,
+            p.squeezer, p.squeeze_byte, p.cfg, p.tables, p.outer_sep, p.inner_sep, p.use_fast16, mut row_out,
+        )
+        p.squeezer = nsq
+        p.squeeze_byte = nsqb
+        p.idx += row_bytes
         p.leftover.clear()
+        if w > 0u64 {
+            out.push_bytes(row_out.view_range(0u64, w))
+        }
         pos = need
         if flush_stdout && out.len() >= OUT_FLUSH_THRESHOLD {
             if !maybe_flush(mut out, true)? { return false }
         }
     }
 
-    if p.use_fast16 {
-        let (new_pos, ok) = process_fast16_chunk(mut p, chunk, pos, mut out, flush_stdout)?
-        if !ok { return false }
-        pos = new_pos
-    } else {
-        while pos + row_bytes <= n {
-            process_full_row(mut p, chunk, pos, mut out)
-            pos += row_bytes
-            if flush_stdout && out.len() >= OUT_FLUSH_THRESHOLD {
+    let rem: u64 = n - pos
+    let full: u64 = (rem / row_bytes) * row_bytes
+    if full > 0u64 {
+        if p.is_empty {
+            write_border_line(mut out, p.cfg, true)
+            p.is_empty = false
+            if flush_stdout && !maybe_flush(mut out, true)? { return false }
+        }
+        let chunk_out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let (w, nsq, nsqb) = format_chunk_into(
+            chunk, pos, pos + full, p.idx + p.cfg.display_offset,
+            p.squeezer, p.squeeze_byte, p.cfg, p.tables, p.outer_sep, p.inner_sep, p.use_fast16, mut chunk_out,
+        )
+        p.squeezer = nsq
+        p.squeeze_byte = nsqb
+        p.idx += full
+        pos += full
+        if w > 0u64 {
+            if flush_stdout {
                 if !maybe_flush(mut out, true)? { return false }
+                if !std.sys.Stdio.write_out_or_broken_pipe(chunk_out.view_range(0u64, w))? {
+                    return false
+                }
+            } else {
+                out.push_bytes(chunk_out.view_range(0u64, w))
             }
         }
     }

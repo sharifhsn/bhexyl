@@ -3,7 +3,6 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::fs::FileExt;
 
 use fearless_simd::Level;
-use memmap2::Mmap;
 use rayon::prelude::*;
 
 use crate::engine::{
@@ -11,14 +10,9 @@ use crate::engine::{
     format_general_line, FormatConfig, PackedColorTables, Squeezer, HEX_PAIR,
 };
 
-/// Isolated `unsafe` safety boundary for read-only `mmap` of a regular file.
-/// Every other line of this crate is 100% safe Rust (`#![deny(unsafe_code)]`).
-#[allow(unsafe_code)]
-fn try_mmap_file(file: &File) -> io::Result<Mmap> {
-    // SAFETY: Read-only mapping of a regular file opened by this process.
-    // Callers fall back to `FileExt::read_at` if mapping fails or is disabled.
-    unsafe { Mmap::map(file) }
-}
+/// Upper bound on total parallel output buffer memory across all worker slots.
+const MAX_BATCH_OUT_BYTES: usize = 16 * 1024 * 1024;
+const TARGET_SLOT_OUT_BYTES: usize = 512 * 1024;
 
 fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<usize> {
     let mut total = 0usize;
@@ -37,22 +31,9 @@ fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result
     Ok(total)
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum FileIoMode {
-    Mmap,
-    Pread,
-}
-
-pub fn default_io_mode() -> FileIoMode {
-    match std::env::var("HEXYL_IO").ok().as_deref() {
-        Some("mmap") => FileIoMode::Mmap,
-        Some("pread") => FileIoMode::Pread,
-        _ => FileIoMode::Pread,
-    }
-}
-
-/// Formats a regular file using either `memmap2::Mmap` or `FileExt::read_at`,
-/// using `rayon` for large non-TTY files and staying lazily single-threaded on small inputs and TTYs.
+/// Formats a regular file via 100% safe `FileExt::read_at` (`pread`).
+/// Stays single-threaded on small inputs (< 1 MiB) and TTYs; uses bounded-memory
+/// `rayon` batches across all flag combinations for large non-TTY files.
 pub fn run_regular_file(
     file: &File,
     file_size: u64,
@@ -60,7 +41,6 @@ pub fn run_regular_file(
     limit: Option<u64>,
     display_offset: u64,
     cfg: &FormatConfig,
-    io_mode: FileIoMode,
 ) -> io::Result<()> {
     let avail = file_size.saturating_sub(skip_offset);
     let eff_len = match limit {
@@ -93,54 +73,28 @@ pub fn run_regular_file(
         stdout.write_all(&hdr_buf[..hdr_n])?;
     }
 
-    let use_mt = !stdout_is_tty && full_len >= 1024 * 1024 && line_len <= 128;
-
-    let mmap_opt = if io_mode == FileIoMode::Mmap {
-        try_mmap_file(file).ok()
-    } else {
-        None
-    };
-
-    let final_sq = if let Some(ref mmap) = mmap_opt {
-        let data = &mmap[skip_offset as usize..skip_offset as usize + eff_len];
-        run_slice_body(
-            &mut stdout,
-            data,
-            full_len,
-            display_offset,
-            cfg,
-            &tables,
-            level,
-            use_mt,
-            stdout_is_tty,
-        )?
-    } else {
-        run_pread_body(
-            &mut stdout,
-            file,
-            skip_offset,
-            full_len,
-            display_offset,
-            cfg,
-            &tables,
-            level,
-            use_mt,
-            stdout_is_tty,
-        )?
-    };
+    let use_mt = !stdout_is_tty && full_len >= 1024 * 1024 && line_len <= 256;
+    let final_sq = run_pread_body(
+        &mut stdout,
+        file,
+        skip_offset,
+        full_len,
+        display_offset,
+        cfg,
+        &tables,
+        level,
+        use_mt,
+        stdout_is_tty,
+    )?;
 
     if tail_len > 0 {
         let mut tail_buf = vec![0u8; tail_len];
-        if let Some(ref mmap) = mmap_opt {
-            let off = skip_offset as usize + full_len;
-            tail_buf.copy_from_slice(&mmap[off..off + tail_len]);
-        } else {
-            read_exact_at(file, &mut tail_buf, skip_offset + full_len as u64)?;
-        }
+        read_exact_at(file, &mut tail_buf, skip_offset + full_len as u64)?;
         let n = format_general_line(
             &tail_buf,
             display_offset + full_len as u64,
             cfg,
+            &tables,
             false,
             &mut hdr_buf,
         );
@@ -150,6 +104,7 @@ pub fn run_regular_file(
             &[],
             display_offset + full_len as u64,
             cfg,
+            &tables,
             false,
             &mut hdr_buf,
         );
@@ -161,115 +116,6 @@ pub fn run_regular_file(
         stdout.write_all(&hdr_buf[..ftr_n])?;
     }
     stdout.flush()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_slice_body<W: Write>(
-    stdout: &mut W,
-    data: &[u8],
-    full_len: usize,
-    display_offset: u64,
-    cfg: &FormatConfig,
-    tables: &PackedColorTables,
-    level: Level,
-    use_mt: bool,
-    stdout_is_tty: bool,
-) -> io::Result<Squeezer> {
-    let line_len = cfg.line_bytes();
-    let max_line = cfg.max_bytes_per_line();
-
-    if full_len == 0 {
-        return Ok(if cfg.use_squeeze {
-            Squeezer::Ignore
-        } else {
-            Squeezer::Disabled
-        });
-    }
-
-    if use_mt {
-        let target_chunk = if full_len >= 128 * 1024 * 1024 {
-            256 * 1024usize
-        } else {
-            32 * 1024usize
-        };
-        let chunk_bytes = ((target_chunk / line_len).max(1)) * line_len;
-        let num_chunks = full_len.div_ceil(chunk_bytes);
-        let lines_per_chunk = chunk_bytes / line_len;
-        let out_buf_cap = lines_per_chunk * max_line + 128;
-
-        let batch_size = 32usize.min(num_chunks);
-        let mut batch: Vec<(Vec<u8>, usize)> = (0..batch_size)
-            .map(|_| (vec![0u8; out_buf_cap], 0))
-            .collect();
-
-        let mut batch_start = 0usize;
-        while batch_start < num_chunks {
-            let count = (num_chunks - batch_start).min(batch_size);
-            batch[..count]
-                .par_iter_mut()
-                .enumerate()
-                .for_each(|(i, (buf, written))| {
-                    let cid = batch_start + i;
-                    let start = cid * chunk_bytes;
-                    let end = (start + chunk_bytes).min(full_len);
-                    let (sq, sq_byte) =
-                        compute_squeezer_state_at(data, start, line_len, cfg.use_squeeze);
-                    let (w, _, _) = format_full_lines(
-                        &data[start..end],
-                        display_offset + start as u64,
-                        cfg,
-                        tables,
-                        sq,
-                        sq_byte,
-                        buf,
-                        level,
-                    );
-                    *written = w;
-                });
-
-            for (buf, written) in &batch[..count] {
-                if *written > 0 {
-                    stdout.write_all(&buf[..*written])?;
-                }
-            }
-            batch_start += count;
-        }
-
-        let (sq, _) = compute_squeezer_state_at(data, full_len, line_len, cfg.use_squeeze);
-        Ok(sq)
-    } else {
-        let target_chunk = if stdout_is_tty { 4 * 1024 } else { 32 * 1024 };
-        let chunk_bytes = ((target_chunk / line_len).max(1)) * line_len;
-        let out_buf_cap = (chunk_bytes / line_len) * max_line + 128;
-        let mut out_buf = vec![0u8; out_buf_cap];
-        let mut pos = 0usize;
-        let mut sq = if cfg.use_squeeze {
-            Squeezer::Ignore
-        } else {
-            Squeezer::Disabled
-        };
-        let mut sq_byte = 0u8;
-        while pos < full_len {
-            let end = (pos + chunk_bytes).min(full_len);
-            let (w, nsq, nsqb) = format_full_lines(
-                &data[pos..end],
-                display_offset + pos as u64,
-                cfg,
-                tables,
-                sq,
-                sq_byte,
-                &mut out_buf,
-                level,
-            );
-            sq = nsq;
-            sq_byte = nsqb;
-            if w > 0 {
-                stdout.write_all(&out_buf[..w])?;
-            }
-            pos = end;
-        }
-        Ok(sq)
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -297,18 +143,24 @@ fn run_pread_body<W: Write>(
     }
 
     if use_mt {
-        let target_chunk = if full_len >= 128 * 1024 * 1024 {
+        // Bound per-slot and total batch output buffers so wide modes (--panels=8 -b binary)
+        // never blow up RSS, while still allowing 256 KiB chunks on huge uniform files.
+        let max_lines_for_budget = (TARGET_SLOT_OUT_BYTES / max_line).max(16);
+        let desired_in = if full_len >= 128 * 1024 * 1024 {
             256 * 1024usize
         } else {
             32 * 1024usize
         };
-        let chunk_bytes = ((target_chunk / line_len).max(1)) * line_len;
+        let lines_per_chunk = (desired_in / line_len)
+            .clamp(16, max_lines_for_budget)
+            .max(1);
+        let chunk_bytes = lines_per_chunk * line_len;
         let num_chunks = full_len.div_ceil(chunk_bytes);
-        let lines_per_chunk = chunk_bytes / line_len;
         let out_buf_cap = lines_per_chunk * max_line + 128;
         let prefix_max = 2 * line_len;
 
-        let batch_size = 32usize.min(num_chunks);
+        let max_slots = (MAX_BATCH_OUT_BYTES / out_buf_cap).clamp(1, 32);
+        let batch_size = max_slots.min(num_chunks);
         let mut batch: Vec<(Vec<u8>, Vec<u8>, io::Result<usize>)> = (0..batch_size)
             .map(|_| (vec![0u8; prefix_max + chunk_bytes], vec![0u8; out_buf_cap], Ok(0)))
             .collect();
@@ -407,16 +259,14 @@ fn run_pread_body<W: Write>(
     }
 }
 
-/// Streaming formatter for stdin / pipes / non-regular inputs.
-pub fn run_streaming<R: Read>(
+/// Unified streaming formatter for stdin, pipes, non-regular inputs, and library `Printer::print_all`.
+pub fn stream_to_writer<R: Read, W: Write>(
     mut reader: R,
+    writer: &mut W,
     limit: Option<u64>,
     display_offset: u64,
     cfg: &FormatConfig,
 ) -> io::Result<()> {
-    let stdout_handle = io::stdout();
-    let mut stdout = stdout_handle.lock();
-
     let level = Level::new();
     let tables = PackedColorTables::build(cfg);
     let line_len = cfg.line_bytes();
@@ -456,8 +306,8 @@ pub fn run_streaming<R: Read>(
         if n == 0 {
             if is_empty {
                 let wn = format_empty(cfg, &mut out_buf);
-                stdout.write_all(&out_buf[..wn])?;
-                return stdout.flush();
+                writer.write_all(&out_buf[..wn])?;
+                return writer.flush();
             }
             let mut wn = 0usize;
             if buffered > 0 {
@@ -465,6 +315,7 @@ pub fn run_streaming<R: Read>(
                     &in_buf[..buffered],
                     display_offset + idx,
                     cfg,
+                    &tables,
                     false,
                     &mut out_buf[wn..],
                 );
@@ -473,21 +324,22 @@ pub fn run_streaming<R: Read>(
                     &[],
                     display_offset + idx,
                     cfg,
+                    &tables,
                     false,
                     &mut out_buf[wn..],
                 );
             }
             wn += format_border(cfg, false, &mut out_buf[wn..]);
             if wn > 0 {
-                stdout.write_all(&out_buf[..wn])?;
+                writer.write_all(&out_buf[..wn])?;
             }
-            return stdout.flush();
+            return writer.flush();
         }
 
         if is_empty {
             let hn = format_border(cfg, true, &mut out_buf);
             if hn > 0 {
-                stdout.write_all(&out_buf[..hn])?;
+                writer.write_all(&out_buf[..hn])?;
             }
             is_empty = false;
         }
@@ -508,7 +360,7 @@ pub fn run_streaming<R: Read>(
             sq_byte = nsqb;
             idx += full as u64;
             if wn > 0 {
-                stdout.write_all(&out_buf[..wn])?;
+                writer.write_all(&out_buf[..wn])?;
             }
             let left = buffered - full;
             if left > 0 {
@@ -519,14 +371,24 @@ pub fn run_streaming<R: Read>(
     }
 }
 
-/// Fast C include mode (`-i` / `--include`).
-pub fn run_include<R: Read>(
-    mut reader: R,
+pub fn run_streaming<R: Read>(
+    reader: R,
     limit: Option<u64>,
-    var_name: Option<&str>,
+    display_offset: u64,
+    cfg: &FormatConfig,
 ) -> io::Result<()> {
     let stdout_handle = io::stdout();
     let mut stdout = stdout_handle.lock();
+    stream_to_writer(reader, &mut stdout, limit, display_offset, cfg)
+}
+
+/// Fast C include mode (`-i` / `--include`).
+pub fn stream_include<R: Read, W: Write>(
+    mut reader: R,
+    writer: &mut W,
+    limit: Option<u64>,
+    var_name: Option<&str>,
+) -> io::Result<()> {
     let mut in_buf = [0u8; 8192];
     let mut out_buf = Vec::with_capacity(65536);
 
@@ -568,7 +430,7 @@ pub fn run_include<R: Read>(
 
         for &byte in &in_buf[..n] {
             if out_buf.len() >= 65000 {
-                stdout.write_all(&out_buf)?;
+                writer.write_all(&out_buf)?;
                 out_buf.clear();
             }
             if line_counter % 12 == 0 {
@@ -596,7 +458,17 @@ pub fn run_include<R: Read>(
     }
 
     if !out_buf.is_empty() {
-        stdout.write_all(&out_buf)?;
+        writer.write_all(&out_buf)?;
     }
-    stdout.flush()
+    writer.flush()
+}
+
+pub fn run_include<R: Read>(
+    reader: R,
+    limit: Option<u64>,
+    var_name: Option<&str>,
+) -> io::Result<()> {
+    let stdout_handle = io::stdout();
+    let mut stdout = stdout_handle.lock();
+    stream_include(reader, &mut stdout, limit, var_name)
 }

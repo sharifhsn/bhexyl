@@ -1,6 +1,6 @@
 namespace bhexyl
 
-priv const READ_CHUNK_SIZE: u64 = 262144u64
+priv const READ_CHUNK_SIZE: u64 = 65536u64
 
 priv fn max_panels_for(term_width: u64, base_digits: u64, group_size: u64, show_pos: bool, show_char: bool) -> u64 {
     let offset: u64 = if show_pos { 10u64 } else { 1u64 }
@@ -35,15 +35,6 @@ priv fn basename_of(path: str) -> str {
     if path.len() > 0u64 { path.clone() } else { "file" }
 }
 
-priv fn flush_stdout(mut out: std.bytes.Bytes) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if out.len() == 0u64 {
-        return true
-    }
-    let ok: bool = std.sys.Stdio.write_out_or_broken_pipe(out.view_of())?
-    out.clear()
-    ok
-}
-
 priv fn stream_stdin(mut p: StreamPrinter, skip: Option<ParsedOffset>, limit: Option<u64>, mut out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let to_skip: u64 = match skip {
         .Some(po) => {
@@ -59,7 +50,6 @@ priv fn stream_stdin(mut p: StreamPrinter, skip: Option<ParsedOffset>, limit: Op
     let rem_limit: u64 = match limit { .Some(v) => v, .None => 0xffffffffffffffffu64 }
     let has_limit: bool = limit.is_some()
 
-    // Skip leading bytes from stdin if requested
     while to_skip > 0u64 {
         buf.clear()
         let got: u64 = std.sys.Stdio.read_in_max(mut buf, if to_skip > READ_CHUNK_SIZE { READ_CHUNK_SIZE } else { to_skip })?
@@ -135,10 +125,6 @@ priv fn build_cfg(
     }
 }
 
-pub fn run_cli_single(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
-    run_cli_impl(args)
-}
-
 pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, std.tasks.Tasks } {
     let opt: CliOptions = try { parse_args(args)? } catch {
         CliError { message } => {
@@ -166,12 +152,13 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
         .Run => (),
     }
 
+    let stdout_is_tty: bool = std.sys.Stdio.is_tty(1i32)
     let no_color_env: bool = std.sys.Env.var("NO_COLOR").is_some()
     let show_color: bool = match opt.color {
         .Never => false,
         .Always => !no_color_env,
         .Force => true,
-        .Auto => if no_color_env { false } else { std.sys.Stdio.is_tty(1i32) },
+        .Auto => if no_color_env { false } else { stdout_is_tty },
     }
     let show_char_panel: bool = !opt.no_characters && !opt.plain
     let show_position_panel: bool = !opt.no_position && !opt.plain
@@ -233,7 +220,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
         return 1u8
     }
 
-    if st.kind == std.sys.FileKind.File && st.len > 0u64 {
+    if st.kind == std.sys.FileKind.File && include_kind == IncludeKind.Off {
         let start_off: u64 = match opt.skip {
             .Some(po) => match po.kind {
                 .Forward => po.value,
@@ -248,39 +235,22 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
             },
             .None => 0u64,
         }
-        let end_off: u64 = match opt.length {
-            .Some(lim) => if start_off >= st.len { st.len } else { let av: u64 = st.len - start_off; start_off + (if lim < av { lim } else { av }) },
-            .None => st.len,
+        let avail: u64 = if start_off >= st.len { 0u64 } else { st.len - start_off }
+        let eff_len: u64 = match opt.length {
+            .Some(lim) => if lim < avail { lim } else { avail },
+            .None => avail,
         }
         let cfg: Config = build_cfg(opt, show_color, show_char_panel, show_position_panel, panels, include_kind, include_name, start_off + opt.display_offset)
         let p: StreamPrinter = new_printer(move cfg, palette)
-        let mapped: Option<std.ReadMap> = try { let m: std.ReadMap = std.sys.Fs.mmap_ro_fd(fd)?; .Some(move m) } catch { std.sys.IoError { .. } => .None }
-        match mapped {
-            .Some(m) => {
-                std.sys.Fs.close_quiet(move fd)
-                let _ = try { m.advise(std.MmapAdvice.Sequential)? } catch { std.os.Errno { .. } => () }
-                let slice: [u8] = m.view_of()
-                let res: u8 = try {
-                    if start_off < end_off && end_off <= slice.len {
-                        let sub: [u8] = slice[start_off..end_off]
-                        let ok: bool = if p.use_fast16 && p.cfg.include_kind == IncludeKind.Off && sub.len >= 524288u64 {
-                            render_mmap_parallel(mut p, sub, mut out)?
-                        } else {
-                            feed_chunk(mut p, sub, mut out, true)?
-                        }
-                        if ok { let _ = finish_printer(mut p, mut out, true)? }
-                    } else {
-                        let _ = finish_printer(mut p, mut out, true)?
-                    }
-                    0u8
-                } catch {
-                    std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Error: write error"); 1u8 },
-                }
-                let _ = try { m.close()? } catch { std.os.Errno { .. } => () }
-                return res
-            },
-            .None => (),
+        let res: u8 = try {
+            let _ = render_regular_file(fd, start_off, eff_len, mut p, mut out, stdout_is_tty)?
+            0u8
+        } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Error: read/write error"); 1u8 },
+            std.os.Errno { .. } => { std.sys.Stdio.eprintln("Error: read error"); 1u8 },
         }
+        std.sys.Fs.close_quiet(move fd)
+        return res
     }
 
     let skip_off: u64 = match opt.skip {
@@ -301,94 +271,6 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
     let code: u8 = try { stream_fd(fd, mut p, opt.length, mut out)? } catch {
         std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Error: read/write error"); 1u8 },
     }
-    std.sys.Fs.close_quiet(move fd)
-    code
-}
-
-priv fn run_cli_impl(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
-    let opt: CliOptions = try { parse_args(args)? } catch {
-        CliError { message } => {
-            std.sys.Stdio.eprintln("Error: $message")
-            return 1u8
-        },
-    }
-    match opt.action {
-        .Help => { let _ = try { std.sys.Stdio.write_out_or_broken_pipe(HELP_TEXT)? } catch { std.sys.IoError { .. } => false }; return 0u8 },
-        .Version => { let line: str = "$VERSION\n"; let _ = try { std.sys.Stdio.write_out_or_broken_pipe(line)? } catch { std.sys.IoError { .. } => false }; return 0u8 },
-        .PrintColorTable => { let pal: Palette = load_palette(); let tbl: std.bytes.Bytes = format_color_table(pal); let _ = try { std.sys.Stdio.write_out_or_broken_pipe(tbl.view_of())? } catch { std.sys.IoError { .. } => false }; return 0u8 },
-        .Run => (),
-    }
-    let no_color_env: bool = std.sys.Env.var("NO_COLOR").is_some()
-    let show_color: bool = match opt.color {
-        .Never => false,
-        .Always => !no_color_env,
-        .Force => true,
-        .Auto => if no_color_env { false } else { std.sys.Stdio.is_tty(1i32) },
-    }
-    let show_char_panel: bool = !opt.no_characters && !opt.plain
-    let show_position_panel: bool = !opt.no_position && !opt.plain
-    let base_digits: u64 = base_digit_width(opt.base)
-    let term_w: u64 = match opt.terminal_width { .Some(w) => w, .None => 80u64 }
-    let panels: u64 = if opt.panels_auto {
-        max_panels_for(term_w, base_digits, opt.group_size, show_position_panel, show_char_panel)
-    } else if opt.panels_explicit is .Some(n) { n }
-    else if opt.terminal_width.is_some() { max_panels_for(term_w, base_digits, opt.group_size, show_position_panel, show_char_panel) }
-    else { let mp: u64 = max_panels_for(term_w, base_digits, opt.group_size, show_position_panel, show_char_panel); if mp < 2u64 { mp } else { 2u64 } }
-
-    let (include_kind, include_name) = if opt.include_mode {
-        match opt.file { .Some(f) => if f == "-" { (IncludeKind.File, "stdin") } else { (IncludeKind.File, basename_of(f)) }, .None => (IncludeKind.Stdin, "") }
-    } else { (IncludeKind.Off, "") }
-
-    let palette: Palette = load_palette()
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(OUT_BUF_CAP)
-    let is_stdin: bool = match opt.file { .None => true, .Some(f) => f == "-" }
-    if is_stdin {
-        let skip_off: u64 = match opt.skip { .Some(po) => if po.kind == OffsetKind.Forward { po.value } else { 0u64 }, .None => 0u64 }
-        let cfg: Config = build_cfg(opt, show_color, show_char_panel, show_position_panel, panels, include_kind, include_name, skip_off + opt.display_offset)
-        let p: StreamPrinter = new_printer(move cfg, palette)
-        return try { stream_stdin(mut p, opt.skip, opt.length, mut out)? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Error: stdin I/O error"); 1u8 } }
-    }
-    let path: str = match opt.file { .Some(f) => f, .None => "" }
-    let fd: std.os.Fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Error: failed to open '$path'"); return 1u8 } }
-    let st: std.sys.Stat = try { std.sys.Fs.stat_fd(fd)? } catch { std.sys.IoError { .. } => { std.sys.Fs.close_quiet(move fd); std.sys.Stdio.eprintln("Error: failed to stat '$path'"); return 1u8 } }
-    if st.kind == std.sys.FileKind.Dir { std.sys.Fs.close_quiet(move fd); std.sys.Stdio.eprintln("Error: '$path' is a directory."); return 1u8 }
-    if st.kind == std.sys.FileKind.File && st.len > 0u64 {
-        let start_off: u64 = match opt.skip {
-            .Some(po) => match po.kind {
-                .Forward => po.value,
-                .BackwardFromEnd => { if po.value > st.len { std.sys.Fs.close_quiet(move fd); std.sys.Stdio.eprintln("Error: seek failed"); return 1u8 }; st.len - po.value },
-            },
-            .None => 0u64,
-        }
-        let end_off: u64 = match opt.length { .Some(lim) => if start_off >= st.len { st.len } else { let av: u64 = st.len - start_off; start_off + (if lim < av { lim } else { av }) }, .None => st.len }
-        let cfg: Config = build_cfg(opt, show_color, show_char_panel, show_position_panel, panels, include_kind, include_name, start_off + opt.display_offset)
-        let p: StreamPrinter = new_printer(move cfg, palette)
-        let mapped: Option<std.ReadMap> = try { let m: std.ReadMap = std.sys.Fs.mmap_ro_fd(fd)?; .Some(move m) } catch { std.sys.IoError { .. } => .None }
-        match mapped {
-            .Some(m) => {
-                std.sys.Fs.close_quiet(move fd)
-                let _ = try { m.advise(std.MmapAdvice.Sequential)? } catch { std.os.Errno { .. } => () }
-                let slice: [u8] = m.view_of()
-                let res: u8 = try {
-                    if start_off < end_off && end_off <= slice.len {
-                        let ok: bool = feed_chunk(mut p, slice[start_off..end_off], mut out, true)?
-                        if ok { let _ = finish_printer(mut p, mut out, true)? }
-                    } else { let _ = finish_printer(mut p, mut out, true)? }
-                    0u8
-                } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Error: write error"); 1u8 } }
-                let _ = try { m.close()? } catch { std.os.Errno { .. } => () }
-                return res
-            },
-            .None => (),
-        }
-    }
-    let skip_off: u64 = match opt.skip {
-        .Some(po) => if po.kind == OffsetKind.Forward { po.value } else { std.sys.Fs.close_quiet(move fd); std.sys.Stdio.eprintln("Error: seek failed"); return 1u8 },
-        .None => 0u64,
-    }
-    let cfg: Config = build_cfg(opt, show_color, show_char_panel, show_position_panel, panels, include_kind, include_name, skip_off + opt.display_offset)
-    let p: StreamPrinter = new_printer(move cfg, palette)
-    let code: u8 = try { stream_fd(fd, mut p, opt.length, mut out)? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Error: read/write error"); 1u8 } }
     std.sys.Fs.close_quiet(move fd)
     code
 }

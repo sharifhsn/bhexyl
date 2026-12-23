@@ -1,4 +1,4 @@
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 pub mod colors;
 pub mod engine;
@@ -12,12 +12,8 @@ pub use input::*;
 use std::io::{self, Read, Write};
 use std::sync::LazyLock;
 
-use fearless_simd::Level;
-
-use crate::engine::{
-    format_border, format_empty, format_full_lines, format_general_line, FormatConfig,
-    PackedColorTables, Squeezer,
-};
+use crate::engine::FormatConfig;
+use crate::runner::{stream_include, stream_to_writer};
 
 pub static COLOR_NULL: LazyLock<String> =
     LazyLock::new(|| init_env_color("NULL", DEFAULT_COLOR_NULL));
@@ -212,146 +208,18 @@ impl<'a, Writer: Write> Printer<'a, Writer> {
         self
     }
 
-    pub fn print_all<Reader: Read>(&mut self, mut reader: Reader) -> io::Result<()> {
+    pub fn print_all<Reader: Read>(&mut self, reader: Reader) -> io::Result<()> {
         match &self.include_mode {
             IncludeMode::File(filename) => {
-                let var_name: String = filename
-                    .chars()
-                    .map(|c| if c.is_alphanumeric() { c } else { '_' })
-                    .collect();
-                writeln!(self.writer, "unsigned char {}[] = {{", var_name)?;
-                let total = self.print_include(&mut reader)?;
-                writeln!(self.writer, "}};")?;
-                writeln!(self.writer, "unsigned int {}_len = {};", var_name, total)?;
-                self.writer.flush()?;
-                return Ok(());
+                stream_include(reader, self.writer, None, Some(filename.as_str()))
             }
             IncludeMode::Stdin | IncludeMode::Slice => {
-                self.print_include(&mut reader)?;
-                self.writer.flush()?;
-                return Ok(());
+                stream_include(reader, self.writer, None, None)
             }
-            IncludeMode::Off => {}
-        }
-
-        let level = Level::new();
-        let tables = PackedColorTables::build(&self.cfg);
-        let line_len = self.cfg.line_bytes();
-        let max_line = self.cfg.max_bytes_per_line();
-        let in_cap = ((64 * 1024usize / line_len).max(1)) * line_len;
-        let out_cap = ((in_cap / line_len) * max_line + 128).max(max_line * 3 + 1024);
-
-        let mut in_buf = vec![0u8; in_cap];
-        let mut out_buf = vec![0u8; out_cap];
-        let mut buffered = 0usize;
-        let mut is_empty = true;
-        let mut idx = 0u64;
-        let mut sq = if self.cfg.use_squeeze {
-            Squeezer::Ignore
-        } else {
-            Squeezer::Disabled
-        };
-        let mut sq_byte = 0u8;
-
-        loop {
-            let n = reader.read(&mut in_buf[buffered..])?;
-            buffered += n;
-
-            if n == 0 {
-                if is_empty {
-                    let wn = format_empty(&self.cfg, &mut out_buf);
-                    self.writer.write_all(&out_buf[..wn])?;
-                    self.writer.flush()?;
-                    return Ok(());
-                }
-                let mut wn = 0usize;
-                if buffered > 0 {
-                    wn += format_general_line(
-                        &in_buf[..buffered],
-                        self.display_offset + idx,
-                        &self.cfg,
-                        false,
-                        &mut out_buf[wn..],
-                    );
-                } else if sq == Squeezer::Delete {
-                    wn += format_general_line(
-                        &[],
-                        self.display_offset + idx,
-                        &self.cfg,
-                        false,
-                        &mut out_buf[wn..],
-                    );
-                }
-                wn += format_border(&self.cfg, false, &mut out_buf[wn..]);
-                if wn > 0 {
-                    self.writer.write_all(&out_buf[..wn])?;
-                }
-                self.writer.flush()?;
-                return Ok(());
-            }
-
-            if is_empty {
-                let hn = format_border(&self.cfg, true, &mut out_buf);
-                if hn > 0 {
-                    self.writer.write_all(&out_buf[..hn])?;
-                }
-                is_empty = false;
-            }
-
-            let full = (buffered / line_len) * line_len;
-            if full > 0 {
-                let (wn, nsq, nsqb) = format_full_lines(
-                    &in_buf[..full],
-                    self.display_offset + idx,
-                    &self.cfg,
-                    &tables,
-                    sq,
-                    sq_byte,
-                    &mut out_buf,
-                    level,
-                );
-                sq = nsq;
-                sq_byte = nsqb;
-                idx += full as u64;
-                if wn > 0 {
-                    self.writer.write_all(&out_buf[..wn])?;
-                }
-                let left = buffered - full;
-                if left > 0 {
-                    in_buf.copy_within(full..buffered, 0);
-                }
-                buffered = left;
+            IncludeMode::Off => {
+                stream_to_writer(reader, self.writer, None, self.display_offset, &self.cfg)
             }
         }
-    }
-
-    fn print_include<Reader: Read>(&mut self, reader: &mut Reader) -> io::Result<usize> {
-        let mut buffer = [0u8; 8192];
-        let mut total_bytes = 0usize;
-        let mut is_first_chunk = true;
-        let mut line_counter = 0usize;
-        loop {
-            let bytes_read = reader.read(&mut buffer)?;
-            if bytes_read == 0 {
-                break;
-            }
-            total_bytes += bytes_read;
-            for &byte in &buffer[..bytes_read] {
-                if line_counter % 12 == 0 {
-                    if !is_first_chunk || line_counter > 0 {
-                        writeln!(self.writer, ",")?;
-                    }
-                    write!(self.writer, "  ")?;
-                    is_first_chunk = false;
-                } else {
-                    write!(self.writer, ", ")?;
-                }
-                write!(self.writer, "0x{:02x}", byte)?;
-                line_counter += 1;
-            }
-        }
-        writeln!(self.writer)?;
-        Ok(total_bytes)
     }
 }
 
